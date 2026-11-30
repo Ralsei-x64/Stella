@@ -15,6 +15,7 @@ ST=$(mktemp -d)
 trap 'rm -rf "$ST"' EXIT
 
 cp -a /src/guest/layer/usr "$ST/usr"
+/src/scripts/steps/27-desktop-display.sh "$ST/usr/lib/steamac/desktop-plugins/kwin/plugins/stella_desktop.so"
 
 if [[ -d $VENUS/usr ]]; then
     cp -a "$VENUS/usr/." "$ST/usr/"

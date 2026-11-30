@@ -59,7 +59,7 @@ Under **Settings → Compatibility**, click **Compatibility…** beside a title.
 
 ## Displays, controls, and sound
 
-With **Settings → Display → Guest display follows the window size** enabled, SteamOS resizes with the window. In fullscreen, Stella uses the active monitor’s pixel dimensions within the virtual display’s limits. On a MacBook with a notch, it uses the area below the camera. A fixed guest resolution lets you keep the same rendering workload when moving between displays.
+With **Settings → Display → Guest display follows the window size** enabled, SteamOS resizes with the window. In fullscreen, Stella uses the active monitor’s pixel dimensions within the virtual display’s limits. On a MacBook with a notch, it uses the area below the camera. Desktop Mode follows the same window size and uses the refresh rate selected under **Settings → Display → Refresh rate**, including 120 and 144 Hz. A fixed guest resolution lets you keep the same rendering workload when moving between displays.
 
 **Close overlay apps while Stella runs** is an optional Display setting for direct Metal presentation. It quits Alcove while Stella is visible in fullscreen and reopens it when you leave that Space, turn the setting off, or quit Stella. It only reopens an app Stella closed.
 

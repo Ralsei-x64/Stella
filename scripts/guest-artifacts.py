@@ -29,8 +29,9 @@ INPUTS = {
     "mesa": MESA_INPUTS,
     "mesa-aarch64": MESA_INPUTS,
     "mesa-x86": MESA_INPUTS,
-    "layer": ("guest/layer/usr", "guest/progress-agent", "scripts/build-image.sh",
-              "scripts/steps/25-progress-agent.sh", "scripts/steps/30-layer.sh") + MESA_INPUTS,
+    "layer": ("guest/layer/usr", "guest/desktop-display", "guest/progress-agent", "scripts/build-image.sh",
+              "scripts/steps/25-progress-agent.sh", "scripts/steps/27-desktop-display.sh",
+              "scripts/steps/lib.sh", "scripts/steps/30-layer.sh") + MESA_INPUTS,
 }
 OUTPUTS = {
     "kernel": (OUT / "Image",),
@@ -50,7 +51,7 @@ COMMANDS = {
     "mesa": "scripts/build-image.sh builder rootfs && guest/mesa/build.sh",
     "mesa-aarch64": "guest/mesa/build.sh fetch aarch64",
     "mesa-x86": "guest/mesa/build.sh fetch x86",
-    "layer": "scripts/build-image.sh builder layer",
+    "layer": "scripts/build-image.sh builder rootfs layer",
 }
 
 

@@ -21,6 +21,8 @@ if [[ $REF == HEAD ]]; then
         mkdir -p "$ST/repo/$(dirname "$path")"
         cp "$ROOT/$path" "$ST/repo/$path"
     done
+    cp -R "$ROOT/guest/desktop-display" "$ST/repo/guest/"
+    cp "$ROOT/scripts/steps/"{27-desktop-display,lib}.sh "$ST/repo/scripts/steps/"
     cp -R "$ROOT/guest/kernel" "$ST/repo/guest/"
     if [[ -f $ROOT/host/dxmt/pin.env ]]; then
         # Include new source files in local builds, but not ignored wmtr/build output.
@@ -34,6 +36,9 @@ else
     git -C "$ROOT" archive "$REF" host/launcher/Info.plist scripts/config.env \
         scripts/steps/20-initramfs.sh scripts/builder/Dockerfile scripts/build-image.sh \
         guest/initramfs/init guest/kernel | tar -xf - -C "$ST/repo"
+    if git -C "$ROOT" cat-file -e "$REF:guest/desktop-display" 2>/dev/null; then
+        git -C "$ROOT" archive "$REF" guest/desktop-display scripts/steps/{27-desktop-display,lib}.sh | tar -xf - -C "$ST/repo"
+    fi
     cp "$ST/repo/host/launcher/Info.plist" "$ST/Info.plist"
     rm -rf "$ST/repo/host"
     if git -C "$ROOT" cat-file -e "$REF:host/dxmt/pin.env" 2>/dev/null; then
