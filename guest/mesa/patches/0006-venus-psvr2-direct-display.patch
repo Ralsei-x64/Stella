@@ -1,0 +1,337 @@
+Subject: [PATCH] venus: enable PS VR2 direct display for the Frame compositor
+
+Open card0 only for the preflight and the immersive SteamVR compositor.
+The Frame compositor requires the custom border extension name but requests
+neither feature. Keep both feature queries accurate. MoltenVK supports a
+dedicated compute family but rejects real-time priority.
+
+SteamVR shares opaque timeline FDs with dashboard clients. Share a DRM
+syncobj in that session, route signals from every queue to that same
+timeline, and consume external waits in the guest. Do not interpret a
+timeline payload as a sync-file FD, which corrupts its pointer.
+
+diff --git a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
+index f7b2669..e94387a 100644
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -373,6 +373,10 @@ vn_device_fix_create_info(const struct vn_device *dev,
+       block_exts[block_count++] = VK_EXT_PCI_BUS_INFO_EXTENSION_NAME;
+    }
+ 
++   if (physical_dev->stella_frame_compositor &&
++       !renderer_exts->EXT_custom_border_color)
++      block_exts[block_count++] = VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME;
++
+    assert(extra_count <= ARRAY_SIZE(extra_exts));
+    assert(block_count <= ARRAY_SIZE(block_exts));
+ 
+@@ -512,6 +516,25 @@ vn_device_init(struct vn_device *dev,
+          break;
+       }
+    }
++   /* Frame disables async rendering if the real-time priority request
++    * fails, then aborts without a compute queue. MoltenVK can service
++    * both queues at the normal priority. Preserve the application's
++    * queue descriptions and unrelated pNext entries. */
++   if (physical_dev->stella_frame_compositor &&
++       final_create_info.pQueueCreateInfos != queue_infos &&
++       create_info->queueCreateInfoCount) {
++      typed_memcpy(queue_infos, create_info->pQueueCreateInfos,
++                   create_info->queueCreateInfoCount);
++      final_create_info.pQueueCreateInfos = queue_infos;
++      for (uint32_t i = 0; i < create_info->queueCreateInfoCount; i++) {
++         const VkDeviceQueueGlobalPriorityCreateInfo *priority =
++            queue_infos[i].pNext;
++         if (priority &&
++             priority->sType == VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO &&
++             priority->globalPriority > VK_QUEUE_GLOBAL_PRIORITY_MEDIUM)
++            queue_infos[i].pNext = priority->pNext;
++      }
++   }
+    result = vn_call_vkCreateDevice(dev->primary_ring, physical_dev_handle,
+                                    &final_create_info, NULL, &dev_handle);
+    STACK_ARRAY_FINISH(queue_infos);
+diff --git a/src/virtio/vulkan/vn_physical_device.h b/src/virtio/vulkan/vn_physical_device.h
+index e7bdc61..7bbf6a8 100644
+--- a/src/virtio/vulkan/vn_physical_device.h
++++ b/src/virtio/vulkan/vn_physical_device.h
+@@ -125,6 +125,9 @@ struct vn_physical_device {
+    VkExternalSemaphoreHandleTypeFlags external_timeline_semaphore_handles;
+ 
+    struct wsi_device wsi_device;
++   int stella_display_fd;
++   bool stella_frame_session;
++   bool stella_frame_compositor;
+ 
+    simple_mtx_t mutex;
+    struct util_sparse_array format_properties;
+diff --git a/src/virtio/vulkan/vn_queue.c b/src/virtio/vulkan/vn_queue.c
+index dd8fc48..573b67f 100644
+--- a/src/virtio/vulkan/vn_queue.c
++++ b/src/virtio/vulkan/vn_queue.c
+@@ -298,6 +298,42 @@ vn_set_temp_cmd(struct vn_queue_submission *submit,
+    }
+ }
+ 
++static bool
++vn_semaphore_external_wait(VkSemaphore handle)
++{
++   return vn_wait_semaphore_is_sync_fd(handle) ||
++          vn_semaphore_from_handle(handle)->shared_timeline;
++}
++
++static VkResult
++vn_wait_shared_timeline(VkDevice device, struct vn_queue_submission *submit,
++                        uint32_t index, VkSemaphore semaphore)
++{
++   uint64_t value;
++   if (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2) {
++      value = submit->submit2_batch->pWaitSemaphoreInfos[index].value;
++   } else {
++      const void *next = submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO
++                            ? submit->submit_batch->pNext
++                            : submit->sparse_batch->pNext;
++      const VkTimelineSemaphoreSubmitInfo *info =
++         vk_find_struct_const(next, TIMELINE_SEMAPHORE_SUBMIT_INFO);
++      if (!info || index >= info->waitSemaphoreValueCount)
++         return VK_ERROR_DEVICE_LOST;
++      value = info->pWaitSemaphoreValues[index];
++   }
++   const VkSemaphoreWaitInfo wait = {
++      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
++      .semaphoreCount = 1,
++      .pSemaphores = &semaphore,
++      .pValues = &value,
++   };
++   /* These waits are submitted by separate processes. As with sync-file
++    * waits, resolve them before sending the batch to the host. */
++   VkResult result = vn_WaitSemaphores(device, &wait, UINT64_MAX);
++   return result;
++}
++
+ static uint64_t
+ vn_get_signal_semaphore_counter(struct vn_queue_submission *submit,
+                                 uint32_t index)
+@@ -395,7 +431,7 @@ vn_queue_submission_init_pnext(struct vn_queue_submission *submit)
+             uint32_t j = 0;
+             for (uint32_t i = 0; i < submit->wait_index_count; i++) {
+                VkSemaphore sem_handle = vn_get_wait_semaphore(submit, i);
+-               if (vn_wait_semaphore_is_sync_fd(sem_handle))
++               if (vn_semaphore_external_wait(sem_handle))
+                   continue;
+ 
+                submit->temp.wait_indices[j++] =
+@@ -447,7 +483,7 @@ vn_queue_submission_init_pnext(struct vn_queue_submission *submit)
+             uint32_t j = 0;
+             for (uint32_t i = 0; i < submit->wait_val_count; i++) {
+                VkSemaphore sem_handle = vn_get_wait_semaphore(submit, i);
+-               if (vn_wait_semaphore_is_sync_fd(sem_handle))
++               if (vn_semaphore_external_wait(sem_handle))
+                   continue;
+ 
+                submit->temp.wait_vals[j++] =
+@@ -524,7 +560,7 @@ vn_queue_submission_count_semaphore(struct vn_queue_submission *submit)
+    const uint32_t wait_count = vn_get_wait_semaphore_count(submit);
+    for (uint32_t i = 0; i < wait_count; i++) {
+       VkSemaphore sem_handle = vn_get_wait_semaphore(submit, i);
+-      fix.wait_sync_fd |= vn_wait_semaphore_is_sync_fd(sem_handle);
++      fix.wait_sync_fd |= vn_semaphore_external_wait(sem_handle);
+       fix.wait_timeline |= vn_semaphore_is_timeline(sem_handle);
+    }
+ 
+@@ -950,6 +986,12 @@ vn_queue_submission_init_wait_semaphores(struct vn_queue_submission *submit)
+    const uint32_t wait_count = vn_get_wait_semaphore_count(submit);
+    for (uint32_t i = 0; i < wait_count; i++) {
+       VkSemaphore sem_handle = vn_get_wait_semaphore(submit, i);
++      if (vn_semaphore_from_handle(sem_handle)->shared_timeline) {
++         VkResult result = vn_wait_shared_timeline(dev_handle, submit, i, sem_handle);
++         if (result != VK_SUCCESS)
++            return result;
++         continue;
++      }
+       if (vn_wait_semaphore_is_sync_fd(sem_handle)) {
+          if (!vn_semaphore_wait_sync_fd(dev_handle, sem_handle))
+             return VK_ERROR_DEVICE_LOST;
+@@ -1052,7 +1094,8 @@ vn_queue_submission_init_syncs(struct vn_queue_submission *submit)
+          submit->temp.sync_vals[sync_index++] = 1;
+       } else if (sem->payload->type == VN_SYNC_TYPE_TIMELINE_SYNC) {
+          const uint64_t sync_val = vn_get_signal_semaphore_counter(submit, i);
+-         submit->temp.syncs[sync_index] = sem->payload->syncs[queue->index];
++         submit->temp.syncs[sync_index] =
++            sem->payload->syncs[sem->shared_timeline ? 0 : queue->index];
+          submit->temp.sync_vals[sync_index++] = sync_val;
+       }
+    }
+diff --git a/src/virtio/vulkan/vn_renderer_virtgpu.c b/src/virtio/vulkan/vn_renderer_virtgpu.c
+index e2739dc..fd77480 100644
+--- a/src/virtio/vulkan/vn_renderer_virtgpu.c
++++ b/src/virtio/vulkan/vn_renderer_virtgpu.c
+@@ -383,7 +383,8 @@ virtgpu_sync_create_from_syncobj(struct vn_renderer *renderer,
+          return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+       }
+    } else {
+-      if (gpu->sync->fd_to_handle(gpu->sync, fd, &syncobj_handle))
++      if (!gpu->sync->fd_to_handle ||
++          gpu->sync->fd_to_handle(gpu->sync, fd, &syncobj_handle))
+          return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+ 
+diff --git a/src/virtio/vulkan/vn_sync.c b/src/virtio/vulkan/vn_sync.c
+index b5f71bb..7c57fad 100644
+--- a/src/virtio/vulkan/vn_sync.c
++++ b/src/virtio/vulkan/vn_sync.c
+@@ -436,6 +436,12 @@ vn_CreateSemaphore(VkDevice device,
+       export_info && (export_info->handleTypes &
+                       VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT);
+ 
++   /* SteamVR and the dashboard share one DRM timeline across processes.
++    * The renderer has no access to guest file descriptors. */
++   sem->shared_timeline = dev->physical_device->stella_frame_session &&
++      dev->renderer->info.has_timeline_sync &&
++      sem->type == VK_SEMAPHORE_TYPE_TIMELINE && export_info &&
++      (export_info->handleTypes & VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT);
+    VkResult result = vn_semaphore_init_payloads(dev, sem, initial_val, alloc);
+    if (result != VK_SUCCESS)
+       goto out_object_base_fini;
+@@ -618,7 +624,8 @@ vn_SignalSemaphore(VkDevice device, const VkSemaphoreSignalInfo *pSignalInfo)
+    }
+ 
+    VkResult result = vn_renderer_sync_write(
+-      dev->renderer, payload->syncs[dev->queue_count], pSignalInfo->value);
++      dev->renderer, payload->syncs[sem->shared_timeline ? 0 : dev->queue_count],
++      pSignalInfo->value);
+    return vn_result(dev->instance, result);
+ }
+ 
+@@ -810,9 +817,25 @@ vn_ImportSemaphoreFdKHR(
+       VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+    const int fd = pImportSemaphoreFdInfo->fd;
+ 
+-   assert(sync_file);
+-
+-   if (!vn_sync_valid_fd(fd))
++   if (dev->physical_device->stella_frame_session &&
++       dev->renderer->sync_ops.create_from_syncobj &&
++       pImportSemaphoreFdInfo->handleType ==
++          VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT &&
++       sem->permanent.type == VN_SYNC_TYPE_TIMELINE_SYNC &&
++       !pImportSemaphoreFdInfo->flags && fd >= 0) {
++      struct vn_renderer_sync *sync;
++      VkResult result = vn_renderer_sync_create_from_syncobj(
++         dev->renderer, fd, false, &sync);
++      if (result != VK_SUCCESS)
++         return result;
++      vn_renderer_sync_destroy(dev->renderer, sem->permanent.syncs[0]);
++      sem->permanent.syncs[0] = sync;
++      sem->shared_timeline = true;
++      close(fd);
++      return VK_SUCCESS;
++   }
++   if (!sync_file || sem->type != VK_SEMAPHORE_TYPE_BINARY ||
++       !vn_sync_valid_fd(fd))
+       return vn_error(dev->instance, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+ 
+    struct vn_sync_payload *temp = &sem->temporary;
+@@ -835,8 +858,19 @@ vn_GetSemaphoreFdKHR(VkDevice device,
+    const bool sync_file =
+       pGetFdInfo->handleType == VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+    struct vn_sync_payload *payload = sem->payload;
+-
+-   assert(sync_file);
++   if (sem->shared_timeline && dev->renderer->sync_ops.export_syncobj &&
++       pGetFdInfo->handleType == VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT &&
++       payload->type == VN_SYNC_TYPE_TIMELINE_SYNC) {
++      int fd = vn_renderer_sync_export_syncobj(
++         dev->renderer, payload->syncs[0], false);
++      if (fd < 0)
++         return vn_error(dev->instance, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++      *pFd = fd;
++      return VK_SUCCESS;
++   }
++   if (!sync_file || (payload->type != VN_SYNC_TYPE_SYNC &&
++                      payload->type != VN_SYNC_TYPE_IMPORTED_SYNC_FD))
++      return vn_error(dev->instance, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+ 
+    int fd = -1;
+    if (payload->type == VN_SYNC_TYPE_SYNC) {
+diff --git a/src/virtio/vulkan/vn_sync.h b/src/virtio/vulkan/vn_sync.h
+index 28d9202..bfd82f3 100644
+--- a/src/virtio/vulkan/vn_sync.h
++++ b/src/virtio/vulkan/vn_sync.h
+@@ -63,6 +63,7 @@ struct vn_semaphore {
+ 
+    VkSemaphoreType type;
+    bool sync_fd_export;
++   bool shared_timeline;
+ 
+    struct vn_sync_payload *payload;
+ 
+diff --git a/src/virtio/vulkan/vn_wsi.c b/src/virtio/vulkan/vn_wsi.c
+index 329350c..03aa94a 100644
+--- a/src/virtio/vulkan/vn_wsi.c
++++ b/src/virtio/vulkan/vn_wsi.c
+@@ -9,6 +9,10 @@
+  */
+ 
+ #include "vn_wsi.h"
++#include "util/os_misc.h"
++#include "util/u_process.h"
++#include <unistd.h>
++#include <fcntl.h>
+ 
+ #include "vk_enum_to_str.h"
+ #include "wsi_common_entrypoints.h"
+@@ -176,15 +180,42 @@ vn_wsi_init(struct vn_physical_device *physical_dev)
+ 
+    const VkAllocationCallbacks *alloc =
+       &physical_dev->instance->base.vk.alloc;
++   /* Keep ordinary games on the render node. Only the HMD compositor
++    * and its preflight need a KMS descriptor for VK_KHR_display. */
++   physical_dev->stella_display_fd = -1;
++   physical_dev->stella_frame_compositor = false;
++   const char *option = os_get_option("STELLA_PSVR2_DIRECT");
++   physical_dev->stella_frame_session = option && !strcmp(option, "1");
++   if (physical_dev->stella_frame_session) {
++      const char *name = util_get_process_name();
++      physical_dev->stella_frame_compositor =
++         name && !strcmp(name, "vrcompositor") && app_name &&
++         !strcmp(app_name, "SteamVR compositor");
++      if ((physical_dev->stella_frame_compositor ||
++           (name && !strcmp(name, "direct-display"))) &&
++          physical_dev->base.vk.instance->enabled_extensions.KHR_display)
++         physical_dev->stella_display_fd =
++            open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
++
++      /* Frame requests the extension by name even when both optional
++       * feature bits are false. Keep the actual sampler feature bits. */
++      if (physical_dev->stella_frame_compositor)
++         physical_dev->base.vk.supported_extensions.EXT_custom_border_color = true;
++   }
++
+    VkResult result = wsi_device_init(
+       &physical_dev->wsi_device, vn_physical_device_to_handle(physical_dev),
+-      vn_wsi_proc_addr, alloc, -1, &physical_dev->instance->drirc.options,
++      vn_wsi_proc_addr, alloc, physical_dev->stella_display_fd,
++      &physical_dev->instance->drirc.options,
+       &(struct wsi_device_options){
+          .sw_device = use_sw_device,
+          .extra_xwayland_image = true,
+       });
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      if (physical_dev->stella_display_fd >= 0)
++         close(physical_dev->stella_display_fd);
+       return result;
++   }
+ 
+    physical_dev->wsi_device.supports_scanout = false;
+    physical_dev->wsi_device.supports_modifiers =
+@@ -201,6 +232,8 @@ vn_wsi_fini(struct vn_physical_device *physical_dev)
+       &physical_dev->instance->base.vk.alloc;
+    physical_dev->base.vk.wsi_device = NULL;
+    wsi_device_finish(&physical_dev->wsi_device, alloc);
++   if (physical_dev->stella_display_fd >= 0)
++      close(physical_dev->stella_display_fd);
+ }
+ 
+ VkResult

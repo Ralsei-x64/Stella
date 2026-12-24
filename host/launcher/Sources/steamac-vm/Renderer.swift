@@ -6,6 +6,11 @@ import QuartzCore
 
 /// Uploads guest frames into an MTLTexture (swizzled per virtio-gpu format) and draws them
 /// aspect-fit into a CAMetalLayer, optionally upscaled by MetalFX (`superResolution`).
+/// When a drawable's command buffer completed, read by its presented handler (perf stats).
+private final class CompletionTime: @unchecked Sendable {
+    var at: CFTimeInterval = 0
+}
+
 final class Renderer {
     let device: MTLDevice
     private let queue: MTLCommandQueue
@@ -51,6 +56,40 @@ final class Renderer {
         return spare?.busyReader
     }
 
+    /// Minimum time each new drawable stays on screen (`present(_:afterMinimumDuration:)`), set by
+    /// VMView from the guest refresh rate and its screen (`minimumFrameDuration(...)`); 0 = the
+    /// next refresh. The guest clock is not phase-locked to the Mac's, so a frame flushed near a
+    /// refresh boundary was shown one refresh early or late: a 60 Hz guest on a 120 Hz display
+    /// held frames for one, two or three refreshes. Now it holds every frame for two.
+    var minimumFrameDuration: CFTimeInterval = 0 {
+        didSet { PerfStats.instance.setMinimumFrameDuration(minimumFrameDuration) }
+    }
+    /// Main thread: drawables presented with a minimum duration and not yet on screen. While one
+    /// waits, a new frame is drawn once it is shown instead of blocking the main thread (input)
+    /// in nextDrawable: the drawable on screen, the one the compositor is still releasing and a
+    /// waiting one already take the layer's three. The texture then holds the newest frame.
+    private var queuedPresents = 0
+    private var lastQueuedPresent: CFTimeInterval = 0
+    private var deferredDraw: (layer: CAMetalLayer, flushedAt: CFTimeInterval)?
+    /// A presented handler can be missed (a window going off screen): after this long the count
+    /// is ignored, and a timer draws a deferred frame even if the guest sends no new one.
+    private static let presentedHandlerTimeout: CFTimeInterval = 0.1
+    private var deferredDrawTimerArmed = false
+
+    /// The whole display refreshes that fit in one guest frame (`refreshInterval`: the screen's
+    /// shortest, `NSScreen.minimumRefreshInterval`), less 0.5 ms so a display a little slower
+    /// than its nominal rate still shows the frame at that refresh, not the next. Never longer
+    /// than a guest frame, so it cannot slow the guest down: 60 Hz on 120 or 240 Hz holds every
+    /// frame for 2 or 4 refreshes, on 144 Hz for 2 or 3 as the ratio requires (never 1); 0 when
+    /// not even two refreshes fit (60 Hz on a 60 or 100 Hz display: nothing to even out).
+    /// `STEAMAC_EVEN_PACING=0` restores presenting at the next refresh.
+    static func minimumFrameDuration(guestRefresh: Int, refreshInterval: CFTimeInterval,
+                                     environment: [String: String]) -> CFTimeInterval {
+        let slack: CFTimeInterval = 0.0005
+        guard environment["STEAMAC_EVEN_PACING"] != "0", guestRefresh > 0, refreshInterval > slack else { return 0 }
+        let refreshes = ((1 / CFTimeInterval(guestRefresh) + slack) / refreshInterval).rounded(.down)
+        return refreshes >= 2 ? refreshes * refreshInterval - slack : 0
+    }
     static let layerFormat: MTLPixelFormat = .bgra8Unorm
 
     /// MetalFX spatial upscaling of the guest frame to its on-screen pixel size whenever that is
@@ -109,12 +148,12 @@ final class Renderer {
     /// Texture pixel format + swizzle presenting the frame bytes as RGB.
     static func textureLayout(for format: UInt32) -> (MTLPixelFormat, MTLTextureSwizzleChannels) {
         switch Int32(format) {
-        case KRUN_DISPLAY_FORMAT_B8G8R8A8_UNORM, KRUN_DISPLAY_FORMAT_B8G8R8X8_UNORM:
+        case KRUN_RESOURCE_FORMAT_B_G_R_A, KRUN_RESOURCE_FORMAT_B_G_R_X:
             return (.bgra8Unorm, MTLTextureSwizzleChannels(red: .red, green: .green, blue: .blue, alpha: .one))
-        case KRUN_DISPLAY_FORMAT_A8R8G8B8_UNORM, KRUN_DISPLAY_FORMAT_X8R8G8B8_UNORM:
+        case KRUN_RESOURCE_FORMAT_A_R_G_B, KRUN_RESOURCE_FORMAT_X_R_G_B:
             // bytes A R G B -> rgba8 channels r=A g=R b=G a=B
             return (.rgba8Unorm, MTLTextureSwizzleChannels(red: .green, green: .blue, blue: .alpha, alpha: .one))
-        case KRUN_DISPLAY_FORMAT_X8B8G8R8_UNORM, KRUN_DISPLAY_FORMAT_A8B8G8R8_UNORM:
+        case KRUN_RESOURCE_FORMAT_X_B_G_R, KRUN_RESOURCE_FORMAT_A_B_G_R:
             // bytes X B G R -> r=X g=B b=G a=R
             return (.rgba8Unorm, MTLTextureSwizzleChannels(red: .alpha, green: .blue, blue: .green, alpha: .one))
         default: // R8G8B8A8 / R8G8B8X8
@@ -266,6 +305,24 @@ final class Renderer {
 
     /// `flushedAt` > 0 marks a new guest frame for the perf stats (on-screen time and latency).
     func draw(to layer: CAMetalLayer, flushedAt: CFTimeInterval = 0) {
+        let paced = minimumFrameDuration > 0
+        if paced, queuedPresents >= 1 {
+            let waited = CACurrentMediaTime() - lastQueuedPresent
+            if waited < Self.presentedHandlerTimeout {
+                deferredDraw = (layer, max(flushedAt, deferredDraw?.flushedAt ?? 0))
+                if !deferredDrawTimerArmed {
+                    deferredDrawTimerArmed = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + (Self.presentedHandlerTimeout - waited)) { [weak self] in
+                        guard let self else { return }
+                        self.deferredDrawTimerArmed = false
+                        if let d = self.deferredDraw { self.draw(to: d.layer, flushedAt: d.flushedAt) }
+                    }
+                }
+                return
+            }
+            queuedPresents = 0
+        }
+        deferredDraw = nil
         let perf = flushedAt > 0 ? PerfStats.shared : nil
         let t0 = perf != nil ? CACurrentMediaTime() : 0
         guard layer.drawableSize.width >= 1, layer.drawableSize.height >= 1,
@@ -283,7 +340,14 @@ final class Renderer {
         }
         if let perf {
             perf.waitedForDrawable(ms: (CACurrentMediaTime() - t0) * 1000)
-            cb.addCompletedHandler { _ in perf.rendered(flushedAt: flushedAt) }
+            // The drawable's real on-screen time against when its rendering completed: a fixed
+            // refresh shows it at the next grid refresh, a variable one when it arrives.
+            let completed = CompletionTime()
+            cb.addCompletedHandler { _ in
+                completed.at = CACurrentMediaTime()
+                perf.rendered(flushedAt: flushedAt)
+            }
+            drawable.addPresentedHandler { d in perf.presented(at: d.presentedTime, completedAt: completed.at) }
         }
         encode(into: drawable.texture, commandBuffer: cb)
         if let capture = captureNextDraw, !layer.framebufferOnly {
@@ -301,7 +365,20 @@ final class Renderer {
                 }
             }
         }
-        cb.present(drawable)
+        if paced {
+            queuedPresents += 1
+            lastQueuedPresent = CACurrentMediaTime()
+            drawable.addPresentedHandler { [weak self] _ in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.queuedPresents = max(0, self.queuedPresents - 1)
+                    if let d = self.deferredDraw { self.draw(to: d.layer, flushedAt: d.flushedAt) }
+                }
+            }
+            cb.present(drawable, afterMinimumDuration: minimumFrameDuration)
+        } else {
+            cb.present(drawable)
+        }
         cb.commit()
         current?.lastReader = cb
     }

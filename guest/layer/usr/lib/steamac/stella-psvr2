@@ -1,0 +1,54 @@
+#!/usr/bin/python3
+"""Import Stella's single PS VR2 USB device. Only this process needs sysfs write access."""
+import socket
+import time
+from pathlib import Path
+
+VHCI = Path("/sys/devices/platform/vhci_hcd.0")
+PORT = 3240
+DEVICE = 0x10001
+SUPER = 5
+EMPTY = 4
+
+
+def ports(controller):
+    for line in (controller / "status").read_text().splitlines():
+        fields = line.split()
+        if len(fields) >= 5 and fields[0] == "ss":
+            yield int(fields[1]), int(fields[2]), int(fields[4], 16)
+
+
+def attach(sock, controller=VHCI):
+    # No device list or host networking. Only one device can be exported on this port.
+    if sock.recv(4, socket.MSG_WAITALL) != b"SVR2":
+        return None
+    port = next((n for n, state, _ in ports(controller) if state == EMPTY), None)
+    if port is None:
+        raise OSError("No free SuperSpeed USB port")
+    # vhci_hcd takes a reference to the stream. No user-space reads after this point.
+    sock.setblocking(True)
+    (controller / "attach").write_text(f"{port} {sock.fileno()} {DEVICE} {SUPER}\n")
+    return port
+
+
+def main():
+    while True:
+        try:
+            with socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM) as sock:
+                sock.settimeout(8)
+                sock.connect((socket.VMADDR_CID_HOST, PORT))
+                sock.setblocking(True)
+                port = attach(sock)
+                if port is not None:
+                    print(f"PS VR2 attached to USB port {port}", flush=True)
+                    while any(n == port and state != EMPTY and device in (0, DEVICE)
+                              for n, state, device in ports(VHCI)):
+                        time.sleep(1)
+                    print("PS VR2 disconnected", flush=True)
+        except OSError as error:
+            print(f"PS VR2 USB connection failed: {error}", flush=True)
+        time.sleep(2)
+
+
+if __name__ == "__main__":
+    main()

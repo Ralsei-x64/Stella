@@ -1,0 +1,14 @@
+[Unit]
+Description=Connect the Stella PlayStation VR2 USB device
+ConditionKernelCommandLine=stella.psvr2=1
+After=systemd-udevd.service
+
+[Service]
+ExecStart=/usr/lib/steamac/stella-psvr2
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_VSOCK
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/sys/devices/platform/vhci_hcd.0/attach

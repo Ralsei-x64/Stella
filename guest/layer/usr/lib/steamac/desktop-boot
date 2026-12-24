@@ -1,0 +1,15 @@
+#!/bin/bash
+# Use the same temporary SDDM override as SteamOS's Switch to Desktop.
+# steamos-manager clears it on login. Keep the persistent default intact
+# and never select Plasma again on a display-manager restart this boot.
+set -eu
+read -r -a args < /proc/cmdline
+[[ " ${args[*]} " == *" stella.desktop=1 "* && " ${args[*]} " != *" stella.frame_vr=1 "* ]] || exit 0
+[[ -f /usr/share/wayland-sessions/plasma.desktop ]] || exit 0
+mkdir /run/stella-desktop-boot 2>/dev/null || exit 0
+file=/etc/sddm.conf.d/zzt-steamos-temp-login.conf
+tmp=$(mktemp "$file.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+printf '[Autologin]\nSession=plasma.desktop\n' > "$tmp"
+chmod 644 "$tmp"
+mv -f "$tmp" "$file"

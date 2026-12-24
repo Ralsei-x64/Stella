@@ -1,0 +1,31 @@
+#!/bin/bash
+# Sourced before the private Plasma bus starts, so both applications and
+# D-Bus activated services see launchers from the very first installation.
+# The signed SteamOS root supplies Flatpak, Discover and the Flathub key.
+for installation in /var/lib/flatpak "${XDG_DATA_HOME:-$HOME/.local/share}/flatpak"; do
+    case ":${XDG_DATA_DIRS:-}:" in
+        *":$installation/exports/share:"*) ;;
+        *) export XDG_DATA_DIRS="$installation/exports/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}" ;;
+    esac
+    case ":$PATH:" in
+        *":$installation/exports/bin:"*) ;;
+        *) export PATH="$PATH:$installation/exports/bin" ;;
+    esac
+done
+unset installation
+
+# Some upgraded disks have no configured system remote. Seed a per-user
+# remote once from Valve's local descriptor, without delaying login for
+# a network check. Respect a disabled remote and subsequent removals.
+stella_flatpak_setup() {
+    local state=${XDG_STATE_HOME:-$HOME/.local/state}/stella remotes
+    [[ ! -e $state/flatpak-ready ]] || return 0
+    remotes=$(flatpak remotes --show-disabled --columns=name) || return 1
+    if ! grep -qx flathub <<< "$remotes"; then
+        flatpak remote-add --user --if-not-exists --from flathub \
+            /etc/flatpak/remotes.d/flathub.flatpakrepo || return 1
+    fi
+    mkdir -p "$state" && touch "$state/flatpak-ready"
+}
+stella_flatpak_setup || echo 'Stella: could not configure Flathub, retrying next Desktop Mode login' >&2
+unset -f stella_flatpak_setup

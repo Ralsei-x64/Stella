@@ -1,0 +1,4 @@
+# Only the active local session gets the USB device and the two Bluetooth hidraw nodes.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="054c", ATTR{idProduct}=="0cde", TAG+="uaccess"
+SUBSYSTEM=="hidraw", KERNELS=="0005:054C:0E4[56].*", TAG+="uaccess"
+SUBSYSTEM=="virtio-ports", ATTR{name}=="stella.vr", TAG+="uaccess"

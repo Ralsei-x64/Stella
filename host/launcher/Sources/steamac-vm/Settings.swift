@@ -20,29 +20,31 @@ final class LauncherSettings: ObservableObject {
     /// Preference keys. `nextStart` keys are read once per boot (see Options.applySettings).
     enum Key: String, CaseIterable {
         // General
-        case showOverlay, verboseOverlay, showStallIndicator, openFullscreen, perfStats, sendCrashReports, muteInBackground, pauseInBackground,
+        case showOverlay, verboseOverlay, showShaderCompiles, showStallIndicator, bootToDesktop, openFullscreen, perfStats, sendCrashReports, muteInBackground, pauseInBackground,
              closeAction, checkForUpdates, followMacTime, followMacKeyboard, shareMacBattery, shareClipboard, shareConcealedClipboard, shareGameStats, discordPresence
         // Display
         case dpiSource, fixedDPI, fixedWidthMM, fixedHeightMM, refreshRate, followWindowSize, windowWidth, windowHeight,
-             windowSizePreset, retinaResolution, metalHUD, superResolution, closeOverlayApps
+             windowSizePreset, retinaResolution, metalHUD, superResolution, closeOverlayApps, fullscreenBehindNotch
         // Mouse
         case autoCaptureGames, gameNames, cursorSize
         // Controller
-        case virtualPad, padType, dualSensePassthrough, controllerID, additionalPads, swapABXY, stickDeadzone
+        case psvr2, psvr2Sense, startFrameVR, virtualPad, padType, dualSensePassthrough, controllerID, additionalPads, swapABXY, stickDeadzone
         // Sound
-        case soundEnabled, soundOutputUID, soundVolume, soundMute, soundLatency
+        case bluetoothMicrophone, soundEnabled, soundOutputUID, soundVolume, soundMute, soundLatency
         // Streaming
         case streamingHost
         // Advanced
         case cpus, memMiB, advancedMemory, advancedRAMMiB, advancedVRAMMiB, sshEnabled, sshPort, network, lanRemotePlay, diskImage, additionalDrives, sharedFolder, sharedMount, sharedLibrary,
-             steamosBranch, steamClient, vulkanDriver, wmtr, wmtrLibrary
+             steamosBranch, steamClient, vulkanDriver, wmtr, wmtrLibrary, gptk, gptkFramework
+        // Shaders
+        case shaderCacheGiB, asyncShaderCompile, shaderCompilesBackground
 
         var nextStart: Bool {
             switch self {
-            case .openFullscreen, .dpiSource, .fixedDPI, .fixedWidthMM, .fixedHeightMM, .refreshRate,
-                 .windowWidth, .windowHeight, .windowSizePreset, .retinaResolution, .metalHUD, .cursorSize, .soundEnabled, .cpus, .memMiB, .advancedMemory, .advancedRAMMiB, .advancedVRAMMiB, .sshEnabled,
+            case .psvr2, .psvr2Sense, .bootToDesktop, .openFullscreen, .dpiSource, .fixedDPI, .fixedWidthMM, .fixedHeightMM, .refreshRate,
+                 .windowWidth, .windowHeight, .windowSizePreset, .retinaResolution, .metalHUD, .cursorSize, .bluetoothMicrophone, .soundEnabled, .cpus, .memMiB, .advancedMemory, .advancedRAMMiB, .advancedVRAMMiB, .sshEnabled,
                  .sshPort, .network, .lanRemotePlay,
-                 .diskImage, .additionalDrives, .sharedFolder, .sharedMount, .sharedLibrary, .steamClient, .followMacTime, .vulkanDriver, .wmtr, .wmtrLibrary:
+                 .diskImage, .additionalDrives, .sharedFolder, .sharedMount, .sharedLibrary, .steamClient, .followMacTime, .vulkanDriver, .wmtr, .wmtrLibrary, .gptk, .gptkFramework, .asyncShaderCompile:
                 return true
             default:
                 return false
@@ -50,21 +52,32 @@ final class LauncherSettings: ObservableObject {
         }
     }
 
+    enum CursorSize: Int, CaseIterable {
+        // Keep the stored values for the presets already shipped. Medium now uses a 48px cursor in the guest.
+        case small = 0
+        case medium = 30
+        case standard = 720
+        case large = 360
+        case extraLarge = 240
+
+        var scaleHeight: Int {
+            self == .medium ? 0 : rawValue
+        }
+
+        var title: String {
+            switch self {
+            case .medium: return String(localized: "Medium")
+            case .small: return String(localized: "Small")
+            case .standard: return String(localized: "Default")
+            case .large: return String(localized: "Large")
+            case .extraLarge: return String(localized: "Extra large")
+            }
+        }
+    }
+
     enum DPISource: String, CaseIterable, Identifiable {
         case auto, dpi, mm
         var id: String { rawValue }
-    }
-
-    enum CursorSize: String, CaseIterable {
-        case small, medium, large
-
-        var scaleHeight: Int {
-            switch self {
-            case .small: return 1440
-            case .medium: return 720
-            case .large: return 480
-            }
-        }
     }
 
     enum Latency: String, CaseIterable, Identifiable {
@@ -126,7 +139,7 @@ final class LauncherSettings: ObservableObject {
         var detail: String {
             switch self {
             case .frame:
-                return String(localized: "Valve's ARM64 client for Steam Frame (a beta for a headset not yet released). Until an account is signed in with Remember me, the Steam Deck client shows the sign-in QR code.")
+                return String(localized: "Valve's ARM64 client for Steam Frame. Until an account is signed in with Remember me, the Steam Deck client shows the sign-in QR code.")
             case .deck:
                 return String(localized: "The public ARM64 Steam Deck client (steamdeck_stable). Standard sign-in with an on-screen QR code.")
             case .deckbeta:
@@ -221,7 +234,7 @@ final class LauncherSettings: ObservableObject {
         }
     }
 
-    /// Experimental: the wmtr virtio-gpu context type (libkrun patch 0018, capset 30), which runs
+    /// Experimental: the wmtr virtio-gpu context type (libkrun patch 0013, capset 30), which runs
     /// DXMT's winemetal calls on the Mac's Metal through a host executor library. libkrun offers it
     /// only with STEAMAC_WMTR=1 and a loadable STEAMAC_WMTR_LIB (set by VM.start); the library
     /// checks its own ABI version against libkrun's.
@@ -324,6 +337,8 @@ final class LauncherSettings: ObservableObject {
     @Published var verboseOverlay = false { didSet { save(.verboseOverlay, verboseOverlay) } }
     @Published var showOverlay = true { didSet { save(.showOverlay, showOverlay) } }
     @Published var showStallIndicator = true { didSet { save(.showStallIndicator, showStallIndicator) } }
+    @Published var showShaderCompiles = true { didSet { save(.showShaderCompiles, showShaderCompiles) } }
+    @Published var bootToDesktop = false { didSet { save(.bootToDesktop, bootToDesktop) } }
     @Published var openFullscreen = false { didSet { save(.openFullscreen, openFullscreen) } }
     @Published var perfStats = false { didSet { save(.perfStats, perfStats) } }
     /// Crash reports and diagnostics through Sentry (CrashReporting); applies now.
@@ -367,11 +382,21 @@ final class LauncherSettings: ObservableObject {
     /// MetalFX spatial upscaling of the guest picture to the window's pixel size (Renderer); applies now.
     @Published var superResolution = false { didSet { save(.superResolution, superResolution) } }
     @Published var closeOverlayApps = false { didSet { save(.closeOverlayApps, closeOverlayApps) } }
+    /// Full screen covers the strip beside and behind the camera housing (VMWindow); read each
+    /// time the window enters full screen.
+    @Published var fullscreenBehindNotch = false { didSet { save(.fullscreenBehindNotch, fullscreenBehindNotch) } }
     // Mouse
-    @Published var cursorSize = CursorSize.small { didSet { save(.cursorSize, cursorSize.rawValue) } }
+    @Published var cursorSize = CursorSize.standard { didSet { save(.cursorSize, cursorSize.rawValue) } }
     @Published var autoCaptureGames = true { didSet { save(.autoCaptureGames, autoCaptureGames) } }
     @Published private(set) var games: [Game] = []
     // Controller
+    @Published var psvr2 = false { didSet { save(.psvr2, psvr2) } }
+    @Published var psvr2Sense = false { didSet { save(.psvr2Sense, psvr2Sense) } }
+    /// Only the dedicated VR preview defaults to opening in the headset.
+    /// Regular Stella requires an explicit choice. Neither enables USB sharing.
+    @Published var startFrameVR = Bundle.main.object(forInfoDictionaryKey: "StellaFrameVRPreview") as? Bool ?? false {
+        didSet { save(.startFrameVR, startFrameVR) }
+    }
     /// SteamOS gets a gamepad while a controller is connected.
     @Published var virtualPad = true { didSet { save(.virtualPad, virtualPad) } }
     @Published var padType = PadType.auto { didSet { save(.padType, padType.rawValue) } }
@@ -386,6 +411,7 @@ final class LauncherSettings: ObservableObject {
     /// Radial stick deadzone in percent (0 = GameController's own only).
     @Published var stickDeadzone = 0 { didSet { save(.stickDeadzone, stickDeadzone) } }
     // Sound
+    @Published var bluetoothMicrophone = false { didSet { save(.bluetoothMicrophone, bluetoothMicrophone) } }
     @Published var soundEnabled = true { didSet { save(.soundEnabled, soundEnabled) } }
     /// "" = system default output (follows changes), else a CoreAudio device UID.
     @Published var soundOutputUID = "" { didSet { save(.soundOutputUID, soundOutputUID) } }
@@ -457,6 +483,16 @@ final class LauncherSettings: ObservableObject {
     /// ("" = the bundled libwmtr_host.dylib).
     @Published var wmtr = false { didSet { save(.wmtr, wmtr) } }
     @Published var wmtrLibrary = "" { didSet { save(.wmtrLibrary, wmtrLibrary) } }
+    @Published var gptk = false { didSet { save(.gptk, gptk) } }
+    @Published var gptkFramework = "" { didSet { save(.gptkFramework, gptkFramework) } }
+    /// The shader store's budget (ShaderStore, Settings > Shaders); applies now.
+    @Published var shaderCacheGiB = ShaderStore.defaultBudgetGiB { didSet { save(.shaderCacheGiB, shaderCacheGiB) } }
+    /// KosmicKrisp leaves a draw or dispatch out of its frame while its program compiles instead
+    /// of waiting for it (off: MESA_KK_ASYNC_DRAWS=0 in the VM process); next start.
+    @Published var asyncShaderCompile = true { didSet { save(.asyncShaderCompile, asyncShaderCompile) } }
+    /// The "Compiling shaders" card counts Steam's background pre-compilation and windows not on
+    /// screen too (off: only what the screen waits for, ShaderCompileMonitor); applies now.
+    @Published var shaderCompilesBackground = true { didSet { save(.shaderCompilesBackground, shaderCompilesBackground) } }
 
     init() {
         let domain = LauncherSettings.domain
@@ -491,6 +527,10 @@ final class LauncherSettings: ObservableObject {
         bool(.verboseOverlay, &verboseOverlay)
         bool(.showOverlay, &showOverlay)
         bool(.showStallIndicator, &showStallIndicator)
+        bool(.showShaderCompiles, &showShaderCompiles)
+        bool(.asyncShaderCompile, &asyncShaderCompile)
+        bool(.shaderCompilesBackground, &shaderCompilesBackground)
+        bool(.bootToDesktop, &bootToDesktop)
         bool(.openFullscreen, &openFullscreen)
         bool(.perfStats, &perfStats)
         bool(.sendCrashReports, &sendCrashReports)
@@ -510,6 +550,7 @@ final class LauncherSettings: ObservableObject {
         int(.fixedWidthMM, &fixedWidthMM)
         int(.fixedHeightMM, &fixedHeightMM)
         int(.refreshRate, &refreshRate)
+        if refreshRate != DisplayRefresh.match { refreshRate = DisplayRefresh.bounded(refreshRate) }
         bool(.followWindowSize, &followWindowSize)
         int(.windowWidth, &windowWidth)
         int(.windowHeight, &windowHeight)
@@ -524,8 +565,15 @@ final class LauncherSettings: ObservableObject {
         bool(.metalHUD, &metalHUD)
         bool(.superResolution, &superResolution)
         bool(.closeOverlayApps, &closeOverlayApps)
-        if let size = d.string(forKey: Key.cursorSize.rawValue).flatMap(CursorSize.init(rawValue:)) { cursorSize = size }
+        bool(.fullscreenBehindNotch, &fullscreenBehindNotch)
+        if let height = d.object(forKey: Key.cursorSize.rawValue) as? Int,
+           let size = CursorSize(rawValue: height) { cursorSize = size }
+        else if let old = d.string(forKey: Key.cursorSize.rawValue),
+                let size = ["small": CursorSize.small, "medium": .medium, "large": .large][old] { cursorSize = size }
         bool(.autoCaptureGames, &autoCaptureGames)
+        bool(.psvr2, &psvr2)
+        bool(.psvr2Sense, &psvr2Sense)
+        bool(.startFrameVR, &startFrameVR)
         bool(.virtualPad, &virtualPad)
         if let s = d.string(forKey: Key.padType.rawValue).flatMap(PadType.init(rawValue:)) { padType = s }
         bool(.dualSensePassthrough, &dualSensePassthrough)
@@ -533,6 +581,8 @@ final class LauncherSettings: ObservableObject {
         bool(.additionalPads, &additionalPads)
         bool(.swapABXY, &swapABXY)
         int(.stickDeadzone, &stickDeadzone)
+        int(.shaderCacheGiB, &shaderCacheGiB)
+        bool(.bluetoothMicrophone, &bluetoothMicrophone)
         bool(.soundEnabled, &soundEnabled)
         string(.soundOutputUID, &soundOutputUID)
         if let v = d.object(forKey: Key.soundVolume.rawValue) as? Double { soundVolume = v }
@@ -567,6 +617,8 @@ final class LauncherSettings: ObservableObject {
         bool(.wmtr, &wmtr)
         string(.wmtrLibrary, &wmtrLibrary)
         reloadPresets()
+        bool(.gptk, &gptk)
+        string(.gptkFramework, &gptkFramework)
         reloadGames()
     }
 
@@ -592,6 +644,10 @@ final class LauncherSettings: ObservableObject {
         case .verboseOverlay: guard let b else { return false }; verboseOverlay = b
         case .showOverlay: guard let b else { return false }; showOverlay = b
         case .showStallIndicator: guard let b else { return false }; showStallIndicator = b
+        case .showShaderCompiles: guard let b else { return false }; showShaderCompiles = b
+        case .asyncShaderCompile: guard let b else { return false }; asyncShaderCompile = b
+        case .shaderCompilesBackground: guard let b else { return false }; shaderCompilesBackground = b
+        case .bootToDesktop: guard let b else { return false }; bootToDesktop = b
         case .openFullscreen: guard let b else { return false }; openFullscreen = b
         case .perfStats: guard let b else { return false }; perfStats = b
         case .sendCrashReports: guard let b else { return false }; sendCrashReports = b
@@ -610,7 +666,7 @@ final class LauncherSettings: ObservableObject {
         case .fixedDPI: guard let i else { return false }; fixedDPI = i
         case .fixedWidthMM: guard let i else { return false }; fixedWidthMM = i
         case .fixedHeightMM: guard let i else { return false }; fixedHeightMM = i
-        case .refreshRate: guard let i else { return false }; refreshRate = i
+        case .refreshRate: guard let i, i == DisplayRefresh.match || DisplayRefresh.range.contains(i) else { return false }; refreshRate = i
         case .followWindowSize: guard let b else { return false }; followWindowSize = b
         case .windowWidth: guard let i else { return false }; windowWidth = i
         case .windowHeight: guard let i else { return false }; windowHeight = i
@@ -622,9 +678,15 @@ final class LauncherSettings: ObservableObject {
         case .metalHUD: guard let b else { return false }; metalHUD = b
         case .superResolution: guard let b else { return false }; superResolution = b
         case .closeOverlayApps: guard let b else { return false }; closeOverlayApps = b
-        case .cursorSize: guard let size = CursorSize(rawValue: text) else { return false }; cursorSize = size
+        case .fullscreenBehindNotch: guard let b else { return false }; fullscreenBehindNotch = b
         case .autoCaptureGames: guard let b else { return false }; autoCaptureGames = b
+        case .cursorSize:
+            guard let i, let size = CursorSize(rawValue: i) else { return false }
+            cursorSize = size
         case .gameNames: return false
+        case .psvr2: guard let b else { return false }; psvr2 = b
+        case .psvr2Sense: guard let b else { return false }; psvr2Sense = b
+        case .startFrameVR: guard let b else { return false }; startFrameVR = b
         case .virtualPad: guard let b else { return false }; virtualPad = b
         case .padType: guard let v = PadType(rawValue: text) else { return false }; padType = v
         case .dualSensePassthrough: guard let b else { return false }; dualSensePassthrough = b
@@ -632,6 +694,8 @@ final class LauncherSettings: ObservableObject {
         case .additionalPads: guard let b else { return false }; additionalPads = b
         case .swapABXY: guard let b else { return false }; swapABXY = b
         case .stickDeadzone: guard let i else { return false }; stickDeadzone = i
+        case .shaderCacheGiB: guard let i, ShaderStore.budgetChoices.contains(i) else { return false }; shaderCacheGiB = i
+        case .bluetoothMicrophone: guard let b else { return false }; bluetoothMicrophone = b
         case .soundEnabled: guard let b else { return false }; soundEnabled = b
         case .soundOutputUID: soundOutputUID = text == "default" ? "" : text
         case .soundVolume: guard let d else { return false }; soundVolume = d
@@ -657,6 +721,8 @@ final class LauncherSettings: ObservableObject {
         case .vulkanDriver: guard let v = VulkanDriver(rawValue: text) else { return false }; vulkanDriver = v
         case .wmtr: guard let b else { return false }; wmtr = b
         case .wmtrLibrary: wmtrLibrary = text == "default" ? "" : text
+        case .gptk: guard let b else { return false }; gptk = b
+        case .gptkFramework: gptkFramework = text
         }
         return true
     }
@@ -672,7 +738,9 @@ final class LauncherSettings: ObservableObject {
         loading = true
         verboseOverlay = fresh.verboseOverlay
         showOverlay = fresh.showOverlay; showStallIndicator = fresh.showStallIndicator
-        openFullscreen = fresh.openFullscreen; perfStats = fresh.perfStats; sendCrashReports = fresh.sendCrashReports
+        showShaderCompiles = fresh.showShaderCompiles; asyncShaderCompile = fresh.asyncShaderCompile
+        shaderCompilesBackground = fresh.shaderCompilesBackground
+        bootToDesktop = fresh.bootToDesktop; openFullscreen = fresh.openFullscreen; perfStats = fresh.perfStats; sendCrashReports = fresh.sendCrashReports
         muteInBackground = fresh.muteInBackground; pauseInBackground = fresh.pauseInBackground
         shareClipboard = fresh.shareClipboard; shareConcealedClipboard = fresh.shareConcealedClipboard
         closeAction = fresh.closeAction; checkForUpdates = fresh.checkForUpdates; shareGameStats = fresh.shareGameStats
@@ -687,9 +755,14 @@ final class LauncherSettings: ObservableObject {
         closeOverlayApps = fresh.closeOverlayApps
         cursorSize = fresh.cursorSize
         autoCaptureGames = fresh.autoCaptureGames
+        psvr2 = fresh.psvr2
+        psvr2Sense = fresh.psvr2Sense
+        startFrameVR = fresh.startFrameVR
+        fullscreenBehindNotch = fresh.fullscreenBehindNotch
         virtualPad = fresh.virtualPad; padType = fresh.padType; dualSensePassthrough = fresh.dualSensePassthrough
         controllerID = fresh.controllerID; additionalPads = fresh.additionalPads; swapABXY = fresh.swapABXY
-        stickDeadzone = fresh.stickDeadzone; soundEnabled = fresh.soundEnabled; soundOutputUID = fresh.soundOutputUID
+        stickDeadzone = fresh.stickDeadzone; bluetoothMicrophone = fresh.bluetoothMicrophone; soundEnabled = fresh.soundEnabled; soundOutputUID = fresh.soundOutputUID
+        shaderCacheGiB = fresh.shaderCacheGiB
         soundVolume = fresh.soundVolume; soundMute = fresh.soundMute; soundLatency = fresh.soundLatency
         advancedMemory = fresh.advancedMemory; advancedRAMMiB = fresh.advancedRAMMiB; advancedVRAMMiB = fresh.advancedVRAMMiB
         cpus = fresh.cpus; memMiB = fresh.memMiB; sshEnabled = fresh.sshEnabled; sshPort = fresh.sshPort; network = fresh.network
@@ -698,6 +771,7 @@ final class LauncherSettings: ObservableObject {
         diskImage = fresh.diskImage; sharedFolder = fresh.sharedFolder; sharedMount = fresh.sharedMount
         sharedLibrary = fresh.sharedLibrary; steamosBranch = fresh.steamosBranch; steamClient = fresh.steamClient
         vulkanDriver = fresh.vulkanDriver; wmtr = fresh.wmtr; wmtrLibrary = fresh.wmtrLibrary
+        gptk = fresh.gptk; gptkFramework = fresh.gptkFramework
         loading = false
         reloadGames()
         log("settings: reset to defaults")
@@ -723,12 +797,12 @@ final class LauncherSettings: ObservableObject {
     /// Effective next-start values (keys the command line overrides do not count).
     private func nextStartSnapshot() -> [Key: String] {
         let values: [Key: Any] = [
-            .openFullscreen: openFullscreen, .dpiSource: dpiSource.rawValue,
+            .psvr2: psvr2, .psvr2Sense: psvr2Sense, .bootToDesktop: bootToDesktop, .openFullscreen: openFullscreen, .dpiSource: dpiSource.rawValue,
             .fixedDPI: dpiSource == .dpi ? fixedDPI : 0,
             .fixedWidthMM: dpiSource == .mm ? fixedWidthMM : 0, .fixedHeightMM: dpiSource == .mm ? fixedHeightMM : 0,
             .refreshRate: refreshRate, .windowWidth: windowWidth, .windowHeight: windowHeight,
             .windowSizePreset: windowSizePreset, .retinaResolution: retinaResolution, .metalHUD: metalHUD,
-            .cursorSize: cursorSize.rawValue, .soundEnabled: soundEnabled, .cpus: cpus, .memMiB: advancedMemory ? 0 : memMiB,
+            .cursorSize: cursorSize.rawValue, .bluetoothMicrophone: bluetoothMicrophone, .soundEnabled: soundEnabled, .cpus: cpus, .memMiB: advancedMemory ? 0 : memMiB,
             .advancedMemory: advancedMemory, .advancedRAMMiB: advancedMemory ? guestRAMMiB : 0,
             .advancedVRAMMiB: advancedMemory ? graphicsBudgetMiB(for: guestRAMMiB) : 0, .sshEnabled: sshEnabled, .sshPort: sshPort,
             .network: network, .lanRemotePlay: lanRemotePlay,
@@ -736,6 +810,8 @@ final class LauncherSettings: ObservableObject {
             .diskImage: diskImage, .sharedFolder: sharedFolder, .sharedMount: sharedMount, .sharedLibrary: sharedLibrary,
             .steamClient: steamClient.rawValue, .followMacTime: followMacTime,
             .vulkanDriver: vulkanDriver.rawValue, .wmtr: wmtr, .wmtrLibrary: wmtrLibrary,
+            .gptk: gptk, .gptkFramework: gptk ? gptkFramework : "",
+            .asyncShaderCompile: asyncShaderCompile,
         ]
         var s: [Key: String] = [:]
         for (k, v) in values where k.nextStart && overrides[k] == nil { s[k] = "\(v)" }

@@ -1,0 +1,127 @@
+diff --git a/include/libkrun_steamac_gpu.h b/include/libkrun_steamac_gpu.h
+index 6c6497b..bb08485 100644
+--- a/include/libkrun_steamac_gpu.h
++++ b/include/libkrun_steamac_gpu.h
+@@ -11,6 +11,10 @@ extern "C" {
+ int32_t krun_display_resize(uint32_t display_id, uint32_t width, uint32_t height,
+                             uint16_t width_mm, uint16_t height_mm);
+ 
++/* Set the generated EDID timing and size together, including refresh-only hotplug. */
++int32_t krun_display_set_mode(uint32_t display_id, uint32_t width, uint32_t height,
++                              uint16_t width_mm, uint16_t height_mm, uint32_t refresh_hz);
++
+ /* Return cumulative GPU activity counters. Either output may be NULL. */
+ int32_t krun_gpu_get_activity(uint64_t *ctrl_cmds, uint64_t *ring_cmds);
+ 
+diff --git a/src/devices/src/display/edid.rs b/src/devices/src/display/edid.rs
+index 1846070..49e92fb 100644
+--- a/src/devices/src/display/edid.rs
++++ b/src/devices/src/display/edid.rs
+@@ -595,6 +595,8 @@ mod tests {
+             (3840, 2160, 60),
+             (3840, 2160, 120),
+             (3840, 2160, 144),
++            (1920, 1080, 360),
++            (3840, 2160, 360),
+             (4096, 2160, 60),
+             (5120, 2880, 60),
+             (6016, 3384, 60),
+diff --git a/src/devices/src/virtio/gpu/runtime.rs b/src/devices/src/virtio/gpu/runtime.rs
+index 1af512f..817ac75 100644
+--- a/src/devices/src/virtio/gpu/runtime.rs
++++ b/src/devices/src/virtio/gpu/runtime.rs
+@@ -14,6 +14,7 @@ pub struct DisplayResize {
+     pub height: u32,
+     pub width_mm: u16,
+     pub height_mm: u16,
++    pub refresh_hz: u32, // zero preserves the current rate for size-only callers
+ }
+ 
+ impl DisplayResize {
+@@ -22,9 +23,12 @@ impl DisplayResize {
+             return false;
+         };
+         let physical_size = PhysicalSize::DimensionsMillimeters(self.width_mm, self.height_mm);
+-        let changed = display.width != self.width
++        let rate = if self.refresh_hz == 0 { params.refresh_rate } else { self.refresh_hz };
++        let changed = params.refresh_rate != rate
++            || display.width != self.width
+             || display.height != self.height
+             || params.physical_size != physical_size;
++        params.refresh_rate = rate;
+         display.width = self.width;
+         display.height = self.height;
+         params.physical_size = physical_size;
+@@ -34,6 +38,7 @@ impl DisplayResize {
+     fn valid_size(self) -> bool {
+         (1..=8192).contains(&self.width)
+             && (1..=8192).contains(&self.height)
++            && (self.refresh_hz == 0 || (24..=360).contains(&self.refresh_hz))
+             && self.width_mm <= 4095
+             && self.height_mm <= 4095
+     }
+@@ -166,6 +171,25 @@ impl DisplayControl {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn refresh_only_hotplug() {
++        let mut display = DisplayInfo::default();
++        let mut mode = DisplayResize {
++            display_id: 0, width: 2560, height: 1440,
++            width_mm: 500, height_mm: 300, refresh_hz: 60,
++        };
++        assert!(mode.apply(&mut display));
++        assert!(!mode.apply(&mut display));
++        mode.refresh_hz = 360;
++        assert!(mode.valid_size());
++        assert!(mode.apply(&mut display));
++        assert!(!mode.apply(&mut display));
++        mode.refresh_hz = 0;
++        assert!(!mode.apply(&mut display));
++        mode.refresh_hz = 361;
++        assert!(!mode.valid_size());
++    }
++
+     #[test]
+     fn newest_resize_is_applied_and_new_events_survive_old_acknowledgments() {
+         let control = DisplayControl::new(1);
+@@ -176,6 +200,7 @@ mod tests {
+                 height: 1440,
+                 width_mm: 500,
+                 height_mm: 300,
++                refresh_hz: 0,
+             };
+             assert_eq!(
+                 control.request_resize(resize),
+diff --git a/src/libkrun/src/steamac_gpu.rs b/src/libkrun/src/steamac_gpu.rs
+index f98fe89..d2a03b4 100644
+--- a/src/libkrun/src/steamac_gpu.rs
++++ b/src/libkrun/src/steamac_gpu.rs
+@@ -7,6 +7,18 @@ pub extern "C" fn krun_display_resize(
+     height: u32,
+     width_mm: u16,
+     height_mm: u16,
++) -> i32 {
++    krun_display_set_mode(display_id, width, height, width_mm, height_mm, 0)
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn krun_display_set_mode(
++    display_id: u32,
++    width: u32,
++    height: u32,
++    width_mm: u16,
++    height_mm: u16,
++    refresh_hz: u32,
+ ) -> i32 {
+     let Some(control) = DisplayControl::current() else {
+         return -libc::ENODEV;
+@@ -17,6 +29,7 @@ pub extern "C" fn krun_display_resize(
+         height,
+         width_mm,
+         height_mm,
++        refresh_hz,
+     })
+ }
+ 

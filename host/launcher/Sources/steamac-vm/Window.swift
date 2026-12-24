@@ -24,8 +24,116 @@ final class SteamacApplication: NSApplication {
     }
 }
 
+/// Uses the camera strip without leaving native full screen (its own Space and Game Mode).
+final class VMWindow: NSWindow {
+    // Latch the preference before AppKit lays out the full-screen window. While exiting, stop
+    // substituting frames, but keep the inset for overlays until the frame leaves the strip.
+    enum NotchMode { case native, enabled, exiting }
+    var notchMode = NotchMode.native
+
+    /// Above the opaque menu bar strip beside the camera housing (levels 24 to 26 on macOS 27).
+    static let aboveMenuBar = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 3)
+    fileprivate let notchPanels = NSHashTable<VMCompanionPanel>.weakObjects()
+    private var levelBeforeNotch: NSWindow.Level?
+    fileprivate var raisedNotchLevel: NSWindow.Level? { levelBeforeNotch == nil ? nil : Self.aboveMenuBar }
+
+    override func setFrame(_ frameRect: NSRect, display flag: Bool) {
+        guard notchMode == .enabled, let target = Self.coveringFrame(for: frameRect) else {
+            return super.setFrame(frameRect, display: flag)
+        }
+        // AppKit asks for the shorter frame again when the window is ordered front or its
+        // Space returns. Passing on even an unchanged full-height frame would be clamped.
+        if target == frame {
+            if flag { displayIfNeeded() }
+            return
+        }
+        super.setFrame(target, display: flag)
+    }
+
+    /// AppKit may have laid out the native frame on a newly attached or reconfigured display.
+    func expandFullScreenFrameIfNeeded() {
+        guard notchMode == .enabled, styleMask.contains(.fullScreen),
+              let target = Self.coveringFrame(for: frame), target != frame else { return }
+        super.setFrame(target, display: true)
+    }
+
+    /// Height of the camera strip actually covered by this window, for top-edge UI.
+    var notchInset: CGFloat {
+        guard notchMode != .native, let screen, screen.frame == frame else { return 0 }
+        return Self.builtInNotchInset(of: screen)
+    }
+
+    private static func builtInNotchInset(of screen: NSScreen) -> CGFloat {
+        let inset = screen.safeAreaInsets.top
+        guard inset > 0,
+              let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+              CGDisplayIsBuiltin(number.uint32Value) != 0 else { return 0 }
+        return inset
+    }
+
+    private static func coveringFrame(for proposed: NSRect) -> NSRect? {
+        for screen in NSScreen.screens {
+            let frame = screen.frame
+            guard proposed.origin == frame.origin, proposed.width == frame.width else { continue }
+            if let target = frameCoveringNotch(proposed, on: frame, topInset: builtInNotchInset(of: screen)) {
+                return target
+            }
+        }
+        return nil
+    }
+
+    /// Accept only a full-width frame from the bottom edge with a plausible full-screen height.
+    /// AppKit can stop a few points below the safe area (e.g. 45 points short for a 40-point inset).
+    static func frameCoveringNotch(_ proposed: NSRect, on screen: NSRect, topInset: CGFloat) -> NSRect? {
+        let missingHeight = screen.height - proposed.height
+        guard topInset > 0, proposed.origin == screen.origin, proposed.width == screen.width,
+              missingHeight >= 0, missingHeight <= topInset + 8 else { return nil }
+        return screen
+    }
+
+    func setNotchLevel(raised: Bool) {
+        if raised {
+            guard levelBeforeNotch == nil else { return }
+            levelBeforeNotch = level
+            level = Self.aboveMenuBar
+        } else {
+            guard let previous = levelBeforeNotch else { return }
+            levelBeforeNotch = nil
+            level = previous
+        }
+        for panel in notchPanels.allObjects { panel.setNotchLevel(raisedNotchLevel) }
+    }
+}
+
+/// Update and statistics panels are ordered beside one particular VM without taking focus.
+final class VMCompanionPanel: NSPanel {
+    private weak var levelHost: VMWindow?
+    private var levelBeforeNotch: NSWindow.Level?
+
+    func followNotchLevel(of window: NSWindow?) {
+        let vm = window as? VMWindow
+        if levelHost !== vm {
+            levelHost?.notchPanels.remove(self)
+            levelHost = vm
+            vm?.notchPanels.add(self)
+        }
+        setNotchLevel(vm?.raisedNotchLevel)
+    }
+
+    fileprivate func setNotchLevel(_ raisedLevel: NSWindow.Level?) {
+        if let raisedLevel {
+            guard levelBeforeNotch == nil else { return }
+            levelBeforeNotch = level
+            level = raisedLevel
+        } else if let previous = levelBeforeNotch {
+            levelBeforeNotch = nil
+            level = previous
+        }
+    }
+}
+
 final class WindowController: NSObject, NSWindowDelegate {
-    let window: NSWindow
+    let window: VMWindow
     let view: VMView
     private let inputs: VMInputs?
     private let mouseMode: MouseMode
@@ -42,7 +150,12 @@ final class WindowController: NSObject, NSWindowDelegate {
     let overlay: OverlayView
     /// "Still working" card shown when the guest GPU goes idle (StallMonitor), above the overlay.
     let stallView: StallIndicatorView
+    /// Short notices near the bottom: a game closed (Report…), low memory at a game start.
+    let noticeView: NoticeCardView
     private var stall: StallMonitor?
+    /// "Compiling shaders…" card in the upper left (ShaderCompileMonitor), above the GPU-idle card.
+    let compileView: StallIndicatorView
+    private var compiles: ShaderCompileMonitor?
     /// Compact boot / shutdown progress while the full overlay is not up before `ready`, and the
     /// no-picture guard's report after it (bottom centre, above the GPU-idle card).
     let pill: ProgressPillView
@@ -76,8 +189,16 @@ final class WindowController: NSObject, NSWindowDelegate {
     /// Last reported presentation state; log changes, not every mouse motion / wmtr present.
     private var lastCursorPresentation: (captured: Bool, covered: Bool, hidden: Bool, overlay: Bool)?
     private var relRemainder = (0.0, 0.0)
+    // Captured relative motion is summed and sent at most every relInterval: high-rate mice (3-6k
+    // events/s measured on a swipe) flood Wine's raw input under FEX and stall the game's frames.
+    private var relPending: (Int32, Int32) = (0, 0)
+    private var relLastSent: CFTimeInterval = 0
+    private var relFlushScheduled = false
+    private static let relInterval: CFTimeInterval = 0.004
     /// Auto mode: where the guest cursor is (guest pixels); nil = unknown, re-anchor first.
     private var guestCursor: (Int, Int)?
+    /// Last position in the game's X window coordinates, including when its X cursor is blank.
+    private var gameCursorReport: GuestCursorReport?
     private var lastPointerMotion = Date.distantPast
     /// The surface gamescope moves the cursor on, in its pixels, as the agent reports it with
     /// each focus line (nil = not reported: the display).
@@ -89,11 +210,17 @@ final class WindowController: NSObject, NSWindowDelegate {
     private var scanoutSize: (Int, Int)
     /// Guest display should become (width, height) px: the window's content size in points times
     /// `pixelScale`.
-    var onGuestSizeRequest: ((Int, Int) -> Void)?
+    var onGuestSizeRequest: ((Int, Int, Int) -> Void)?
+    var matchDisplay = false { didSet { scheduleGuestResize() } }
     private var requestedGuestSize: (Int, Int)
     private var preStreamGuestSize: (Int, Int)
     private var guestResizeWork: DispatchWorkItem?
+    // A hotplug while Linux is enumerating the two virtio outputs can leave
+    // the non-desktop connector without modes until gamescope opens it.
+    // Coalesce window changes until the regular session is ready.
+    private var waitingForHeadsetProbe = false
     private var inFullScreenTransition = false
+    private var lastNotchInset: CGFloat = 0
     static let minGuestSize = NSSize(width: 800, height: 500)
     /// Guest pixels per window point for this session (Settings > Display > Retina resolution:
     /// the screen's backing scale at boot, else 1).
@@ -114,11 +241,13 @@ final class WindowController: NSObject, NSWindowDelegate {
         self.preStreamGuestSize = guest
         let rect = NSRect(x: 0, y: 0, width: width, height: height)
         let screen = WindowController.targetScreen()
-        window = NSWindow(contentRect: rect, styleMask: [.titled, .closable, .miniaturizable, .resizable],
+        window = VMWindow(contentRect: rect, styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false, screen: screen)
         view = VMView(frame: rect, renderer: renderer, contentPixelSize: CGSize(width: guest.0, height: guest.1))
         overlay = OverlayView(frame: rect)
         stallView = StallIndicatorView(frame: rect)
+        compileView = StallIndicatorView(frame: rect, placement: .topLeft)
+        noticeView = NoticeCardView(frame: rect)
         pill = ProgressPillView(frame: rect)
         pauseView = PauseOverlayView(frame: rect)
         sleepView = PauseOverlayView(frame: rect, style: .sleeping)
@@ -128,18 +257,37 @@ final class WindowController: NSObject, NSWindowDelegate {
         window.title = title
         window.contentView = view
         window.delegate = self
+        let notifications = NotificationCenter.default
+        notifications.addObserver(self, selector: #selector(windowDidChangeScreen),
+                                  name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
+            notifications.addObserver(self, selector: #selector(notchFocusChanged), name: name, object: nil)
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(notchFocusChanged),
+                                                          name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         window.collectionBehavior = [.fullScreenPrimary, .managed]
         window.acceptsMouseMovedEvents = true
         window.isReleasedWhenClosed = false
         window.backgroundColor = .black
         window.contentMinSize = WindowController.minGuestSize
-        fitToScreen(width: width, height: height)
-        window.center()
+        if let screen, PSVR2Display.available {
+            // NSWindow.center() can move an explicitly placed window back to
+            // the display containing the pointer. Position in desktop coordinates.
+            window.setContentSize(Self.initialContentSize(width: width, height: height, screen: screen))
+            center(on: screen)
+        } else {
+            fitToScreen(width: width, height: height)
+            window.center()
+        }
         view.controller = self
         overlay.frame = view.bounds
         view.addSubview(overlay)
         stallView.frame = view.bounds
         view.addSubview(stallView)
+        compileView.frame = view.bounds
+        view.addSubview(compileView)
+        noticeView.frame = view.bounds
+        view.addSubview(noticeView)
         pill.frame = view.bounds
         view.addSubview(pill)
         pill.onClick = { [weak self] in self?.expandPill() }
@@ -149,6 +297,7 @@ final class WindowController: NSObject, NSWindowDelegate {
             self?.updatePill()
         }
         stallView.onVisibilityChange = { [weak self] in self?.refreshHostCursor() }
+        noticeView.onVisibilityChange = { [weak self] in self?.refreshHostCursor() }
         pauseView.frame = view.bounds
         view.addSubview(pauseView)
         sleepView.frame = view.bounds
@@ -165,7 +314,7 @@ final class WindowController: NSObject, NSWindowDelegate {
             self?.overlay.verbose = enabled
         })
         subscriptions.append(settings.$showOverlay.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] on in
-            guard let self else { return }
+            guard let self, self.progress?.isShrinking != true else { return }
             if !on { self.overlay.hide() }
             else if self.bootOrShutdown { self.overlay.show() }
         })
@@ -187,14 +336,27 @@ final class WindowController: NSObject, NSWindowDelegate {
 
     func show() {
         window.makeKeyAndOrderFront(nil)
+        if let current = window.screen, PSVR2Display.isHeadset(current), let desktop = Self.targetScreen() {
+            center(on: desktop)
+        }
         window.makeFirstResponder(self.view)
         NSApp.activate()
     }
 
-    /// The screen the window opens on: the one under the mouse pointer, else the main screen.
+    private func center(on screen: NSScreen) {
+        let area = screen.visibleFrame
+        window.setFrameOrigin(NSPoint(x: (area.midX - window.frame.width / 2).rounded(),
+                                      y: (area.midY - window.frame.height / 2).rounded()))
+    }
+
+    /// Prefer the screen under the pointer. macOS allows the pointer to
+    /// wander onto the extended headset, which is reserved for stereo output.
     static func targetScreen() -> NSScreen? {
         let mouse = NSEvent.mouseLocation
-        return NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
+        let screens = NSScreen.screens
+        let preferred = screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
+        if let preferred, !PSVR2Display.isHeadset(preferred) { return preferred }
+        return screens.first { !PSVR2Display.isHeadset($0) }
     }
 
     /// Initial content size: the requested size in points (Retina: 2x2 physical pixels each), shrunk
@@ -299,7 +461,7 @@ final class WindowController: NSObject, NSWindowDelegate {
         restoreStreamDisplay = false
         guestResizeWork?.cancel()
         requestedGuestSize = (width, height)
-        onGuestSizeRequest?(width, height)
+        onGuestSizeRequest?(width, height, view.guestRefreshRate)
     }
 
     func endStreamDisplay() {
@@ -309,32 +471,32 @@ final class WindowController: NSObject, NSWindowDelegate {
         guard !holdGuestSize else { return }
         let size = settings.followWindowSize ? guestSizeForWindow() : preStreamGuestSize
         requestedGuestSize = size
-        onGuestSizeRequest?(size.0, size.1)
+        onGuestSizeRequest?(size.0, size.1, view.guestRefreshRate)
+        scheduleGuestResize()
     }
     /// One-shot: the window has left full screen.
     var onDidExitFullScreen: (() -> Void)?
 
     /// Debounced: never during a live drag or a fullscreen transition (the last frame is scaled
     /// meanwhile); fires once the size has been stable for `guestResizeDebounce`.
-    private func scheduleGuestResize() {
+    func scheduleGuestResize() {
         guestResizeWork?.cancel()
-        guard settings.followWindowSize else { return }
+        guard settings.followWindowSize || matchDisplay else { return }
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.window.inLiveResize, !self.inFullScreenTransition,
-                  !self.holdGuestSize, !self.streamHoldsGuestSize else { return }
-            let size = self.guestSizeForWindow()
-            guard size != self.requestedGuestSize else { return }
+                  !self.waitingForHeadsetProbe, !self.holdGuestSize, !self.streamHoldsGuestSize else { return }
+            let size = self.settings.followWindowSize ? self.guestSizeForWindow() : self.requestedGuestSize
+            var hz = self.view.guestRefreshRate
+            if self.matchDisplay, let screen = self.window.screen { hz = DisplayRefresh.rate(on: screen) }
+            guard size != self.requestedGuestSize || hz != self.view.guestRefreshRate else { return }
             self.requestedGuestSize = size
-            self.onGuestSizeRequest?(size.0, size.1)
+            self.view.guestRefreshRate = hz
+            self.onGuestSizeRequest?(size.0, size.1, hz)
         }
         guestResizeWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + WindowController.guestResizeDebounce, execute: work)
     }
 
-    func windowDidChangeScreen(_ notification: Notification) {
-        view.updatePresentationSize()
-        scheduleGuestResize()
-    }
     func windowDidChangeBackingProperties(_ notification: Notification) { scheduleGuestResize() }
 
     func windowDidEndLiveResize(_ notification: Notification) { scheduleGuestResize() }
@@ -342,29 +504,91 @@ final class WindowController: NSObject, NSWindowDelegate {
     /// Programmatic / zoom-button resizes (no live resize session).
     func windowDidResize(_ notification: Notification) {
         if !window.inLiveResize && !inFullScreenTransition { scheduleGuestResize() }
+        updateNotchPresentation()
         refreshHostCursor()
     }
 
-    func windowWillEnterFullScreen(_ notification: Notification) { inFullScreenTransition = true }
-    func windowWillExitFullScreen(_ notification: Notification) { inFullScreenTransition = true }
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        inFullScreenTransition = true
+        window.notchMode = settings.fullscreenBehindNotch ? .enabled : .native
+    }
+    func windowWillExitFullScreen(_ notification: Notification) {
+        inFullScreenTransition = true
+        if window.notchMode == .enabled {
+            window.notchMode = .exiting
+            updateNotchPresentation()
+            if lastNotchInset > 0 { refreshHostCursor() }
+        }
+    }
     func windowDidEnterFullScreen(_ notification: Notification) {
-        inFullScreenTransition = false
-        view.updatePresentationSize()
-        scheduleGuestResize()
-        refreshHostCursor()
+        finishFullScreenTransition()
     }
     func windowDidExitFullScreen(_ notification: Notification) {
-        inFullScreenTransition = false
-        view.updatePresentationSize()
-        scheduleGuestResize()
-        refreshHostCursor()
+        window.notchMode = .native
+        finishFullScreenTransition()
         if let done = onDidExitFullScreen {
             onDidExitFullScreen = nil
             done()
         }
     }
-    func windowDidFailToEnterFullScreen(_ window: NSWindow) { inFullScreenTransition = false }
-    func windowDidFailToExitFullScreen(_ window: NSWindow) { inFullScreenTransition = false }
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        self.window.notchMode = .native
+        finishFullScreenTransition()
+    }
+    func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        if self.window.notchMode == .exiting { self.window.notchMode = .enabled }
+        finishFullScreenTransition()
+    }
+
+    private func finishFullScreenTransition() {
+        inFullScreenTransition = false
+        window.expandFullScreenFrameIfNeeded()
+        view.updatePresentationSize()
+        updateNotchPresentation()
+        scheduleGuestResize()
+        refreshHostCursor()
+    }
+
+    private var ownsNotchFocus: Bool { NSApp.isActive && window.isKeyWindow && window.isOnActiveSpace }
+
+    private func updateNotchPresentation() {
+        let inset = window.notchInset
+        let changed = inset != lastNotchInset
+        guard inset > 0 || changed else { return }
+        if changed {
+            lastNotchInset = inset
+            compileView.needsLayout = true
+            resumeChip.needsLayout = true
+        }
+        let raised = inset > 0 && !inFullScreenTransition && ownsNotchFocus
+        // Restore the native level as soon as the VM leaves the camera strip or loses focus.
+        window.setNotchLevel(raised: raised)
+        if captured && (changed || !raised) { releasePointer() }
+    }
+
+    @objc private func notchFocusChanged(_ notification: Notification) {
+        guard lastNotchInset > 0 || window.notchInset > 0 else { return }
+        if !ownsNotchFocus { releaseAll() }   // a Space or app switch need not resign the key window
+        updateNotchPresentation()
+        if ownsNotchFocus { refreshHostCursor() }
+    }
+
+    func windowDidChangeScreen(_ notification: Notification) {
+        view.updatePresentationSize()
+        scheduleGuestResize()
+        guard window.notchMode != .native else { return }
+        let wasCoveringNotch = lastNotchInset > 0
+        if captured && (wasCoveringNotch || window.notchInset > 0) { releasePointer() }
+        updateNotchPresentation()
+        if wasCoveringNotch { refreshHostCursor() }
+        // Let AppKit settle the screen and frame before probing its new full-screen geometry.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.inFullScreenTransition, self.window.notchMode == .enabled else { return }
+            self.window.expandFullScreenFrameIfNeeded()
+            self.updateNotchPresentation()
+            if self.lastNotchInset > 0 { self.refreshHostCursor() }
+        }
+    }
 
     func setStatus(_ status: String?) {
         let title = status.map { String(localized: "\(baseTitle) — \($0)", comment: "Window title: app name and current status") } ?? baseTitle
@@ -440,8 +664,9 @@ final class WindowController: NSObject, NSWindowDelegate {
     // MARK: overlay
 
     /// Attach progress to the main VM window before its first presentation.
-    func attach(progress: BootProgress) {
+    func attach(progress: BootProgress, hasHeadset: Bool = false) {
         self.progress = progress
+        waitingForHeadsetProbe = hasHeadset && progress.state.phase == .boot
         overlay.verbose = settings.verboseOverlay
         overlay.verboseScreen.lines = { [weak progress] in progress?.verboseLines ?? [] }
         progress.onVerboseChange = { [weak self] in
@@ -449,7 +674,7 @@ final class WindowController: NSObject, NSWindowDelegate {
             overlay.verboseScreen.setNeedsDisplay()
         }
         overlay.update(progress.state)
-        if settings.showOverlay { overlay.show(animated: false) }
+        if progress.isShrinking || settings.showOverlay { overlay.show(animated: false) }
         let previous = progress.onChange
         progress.onChange = { [weak self] s in previous?(s); self?.progressChanged(s) }
         let previousFocus = progress.onFocus
@@ -467,6 +692,7 @@ final class WindowController: NSObject, NSWindowDelegate {
             previousCursorPosition?(x, y, w, h)
             self?.view.guestCursorPosition(x: x, y: y, windowWidth: w, windowHeight: h)
         }
+        progress.onCursorReport = { [weak self] report in self?.gameCursorReport = report }
         let previousReady = progress.onReady
         progress.onReady = { [weak self] in previousReady?(); self?.overlay.hide() }
         updatePill()
@@ -474,6 +700,10 @@ final class WindowController: NSObject, NSWindowDelegate {
     }
 
     private func progressChanged(_ s: ProgressState) {
+        if waitingForHeadsetProbe && s.phase == .running {
+            waitingForHeadsetProbe = false
+            scheduleGuestResize()
+        }
         let wasShuttingDown = overlay.isShuttingDown
         overlay.update(s)
         if !wasShuttingDown && overlay.isShuttingDown {
@@ -521,6 +751,7 @@ final class WindowController: NSObject, NSWindowDelegate {
     }
 
     func toggleOverlay() {
+        guard progress?.isShrinking != true else { return }
         if overlay.shown { overlay.hide() } else { overlay.show() }
     }
 
@@ -529,7 +760,7 @@ final class WindowController: NSObject, NSWindowDelegate {
         // Both callers are AppKit's main-thread menu/event dispatch, even though this
         // controller predates actor annotations.
         MainActor.assumeIsolated {
-            guard settings.metalHUD || MetalHUD.confirmEnable(current: settings.metalHUD, nextDriver: settings.vulkanDriver) else { return }
+            guard settings.metalHUD || MetalHUD.confirmEnable() else { return }
             settings.metalHUD.toggle()
         }
     }
@@ -539,7 +770,7 @@ final class WindowController: NSObject, NSWindowDelegate {
         view.metalHUD = shown
         CrashReporting.metalHUDChanged()
         log("display: Metal Performance HUD \(shown ? "on" : "off") (library \(MetalHUD.loaded ? "loaded" : "not loaded"))")
-        if on && MetalHUD.driver == .kosmickrisp { log("display: \(MetalHUD.kosmicKrispNote)") }
+        if on { log("display: \(MetalHUD.crashWarning)") }
         if on && !shown { log("display: enabling the Metal Performance HUD requires a VM restart") }
         view.redraw()   // the HUD changes with the next present; an idle guest sends none
     }
@@ -571,9 +802,28 @@ final class WindowController: NSObject, NSWindowDelegate {
         stall.start()
     }
 
+    /// The shader-compile card follows `ready` and the overlay like the GPU-idle card, and
+    /// Settings > Shaders; the owner sets the game / VM pauses.
+    func attach(compiles: ShaderCompileMonitor) {
+        self.compiles = compiles
+        compiles.enabled = settings.showShaderCompiles
+        compiles.includeBackground = settings.shaderCompilesBackground
+        subscriptions.append(settings.$showShaderCompiles.dropFirst().receive(on: DispatchQueue.main).sink { [weak compiles] on in
+            log("shaders: indicator \(on ? "on" : "off")")
+            compiles?.enabled = on
+        })
+        subscriptions.append(settings.$shaderCompilesBackground.dropFirst().receive(on: DispatchQueue.main).sink { [weak compiles] on in
+            log("shaders: indicator counts \(on ? "every compile" : "what the screen waits for")")
+            compiles?.includeBackground = on
+        })
+        updateStallGate()
+        compiles.start()
+    }
+
     private func updateStallGate() {
-        guard let stall else { return }
-        stall.suppressed = overlay.shown || bootOrShutdown
+        let suppressed = overlay.shown || bootOrShutdown
+        stall?.suppressed = suppressed
+        compiles?.suppressed = suppressed
     }
 
     /// "Waiting for SteamOS to draw…" in the pill after `ready` (never during game focus, sleep,
@@ -610,7 +860,7 @@ final class WindowController: NSObject, NSWindowDelegate {
     }
 
     /// Read back the next presented drawable; `composite` = drawable with the overlay, the
-    /// GPU-idle indicator, the progress pill, the "Game paused" / "SteamOS is sleeping" cards and
+    /// GPU-idle indicator, the notice card, the progress pill, the "Game paused" / "SteamOS is sleeping" cards and
     /// the "Resuming…" chip on top, at 2x.
     func captureWindow(_ done: @escaping (_ drawable: CGImage?, _ composite: CGImage?) -> Void) {
         view.renderer.captureNextDraw = { [weak self] bytes, w, h in
@@ -619,6 +869,8 @@ final class WindowController: NSObject, NSWindowDelegate {
                 guard let self else { return done(drawable, nil) }
                 var composite = self.overlay.renderImage(scale: 2, under: drawable)
                 composite = self.stallView.renderImage(scale: 2, under: composite)
+                composite = self.compileView.renderImage(scale: 2, under: composite)
+                composite = self.noticeView.renderLayerImage(scale: 2, under: composite)
                 composite = self.pill.renderImage(scale: 2, under: composite)
                 for v in [self.pauseView, self.sleepView] as [NSView] {
                     composite = v.renderLayerImage(scale: 2, under: composite)
@@ -648,8 +900,14 @@ final class WindowController: NSObject, NSWindowDelegate {
         return false
     }
 
-    func windowDidResignKey(_ notification: Notification) { releaseAll() }
-    func windowDidBecomeKey(_ notification: Notification) { refreshHostCursor() }
+    func windowDidResignKey(_ notification: Notification) {
+        releaseAll()
+        updateNotchPresentation()
+    }
+    func windowDidBecomeKey(_ notification: Notification) {
+        updateNotchPresentation()
+        refreshHostCursor()
+    }
     func windowDidMiniaturize(_ notification: Notification) { releaseAll() }
 
     // MARK: keyboard
@@ -716,7 +974,7 @@ final class WindowController: NSObject, NSWindowDelegate {
     }
 
     private func sendKey(_ code: UInt16, _ down: Bool) {
-        inputs?.keyboard.send([(EV.KEY, code, down ? 1 : 0)])
+        inputs?.keyboard.send((EV.KEY, code, down ? 1 : 0))
     }
 
     private func toggleFullScreen() {
@@ -756,6 +1014,7 @@ final class WindowController: NSObject, NSWindowDelegate {
         guestSurface = s
         log("input: guest pointer surface " + (s.map { "\($0.0)x\($0.1)" } ?? "= display"))
         guestCursor = nil
+        gameCursorReport = nil
         refreshHostCursor()   // auto mode: the picture is this surface's rectangle
     }
 
@@ -792,6 +1051,7 @@ final class WindowController: NSObject, NSWindowDelegate {
         updateNoPictureGate()
         log("input: guest focus \(f)")
         guestCursor = nil
+        gameCursorReport = nil
         // Back in Steam / desktop (or a game without auto-capture): give the pointer back.
         if captured && mouseMode == .auto && !clickCaptures { releasePointer() }
         updateTitle()
@@ -883,10 +1143,12 @@ extension WindowController {
     var pointerCaptured: Bool { captured }
 
     func grabPointer() {
-        guard inputs != nil, !captured else { return }
+        guard inputs != nil, !captured,
+              window.notchInset == 0 || (!inFullScreenTransition && ownsNotchFocus) else { return }
         releaseButtons()
         captured = true
         relRemainder = (0, 0)
+        relPending = (0, 0)
         CGAssociateMouseAndMouseCursorPosition(0)
         NSCursor.hide()
         refreshHostCursor()
@@ -910,8 +1172,9 @@ extension WindowController {
     }
 
     private func releaseButtons() {
-        for b in tabletButtons { inputs?.tablet.send([(EV.KEY, b, 0)]) }
-        for b in mouseButtons { inputs?.mouse.send([(EV.KEY, b, 0)]) }
+        flushRelative()
+        for b in tabletButtons { inputs?.tablet.send((EV.KEY, b, 0)) }
+        for b in mouseButtons { inputs?.mouse.send((EV.KEY, b, 0)) }
         tabletButtons.removeAll()
         mouseButtons.removeAll()
     }
@@ -963,7 +1226,8 @@ extension WindowController {
         }
         var hide = Self.hostCursorShouldBeHidden(mouseMode: mouseMode, captured: captured)
             && !bootOrShutdown && !overlay.shown && !pauseView.shown && !guestAsleep
-            && window.isKeyWindow && inPicture(at: location)
+            && window.isKeyWindow && (lastNotchInset == 0 || (!inFullScreenTransition && ownsNotchFocus))
+            && inPicture(at: location)
         if hide, let sup = view.superview {
             hide = view.hitTest(sup.convert(location, from: nil)) === view
         }
@@ -1030,6 +1294,16 @@ extension WindowController {
         pointerMap.surfacePoint(view.convert(e.locationInWindow, from: nil))
     }
 
+    private func sendRel(_ dev: InputDevice, _ dx: Int32, _ dy: Int32) {
+        if dx != 0 && dy != 0 {
+            dev.send((EV.REL, REL.X, dx), (EV.REL, REL.Y, dy))
+        } else if dx != 0 {
+            dev.send((EV.REL, REL.X, dx))
+        } else if dy != 0 {
+            dev.send((EV.REL, REL.Y, dy))
+        }
+    }
+
     private func moveTablet(_ e: NSEvent) {
         guard let inputs else { return }
         let (ux, uy) = view.unitPoint(for: e)
@@ -1037,7 +1311,19 @@ extension WindowController {
         let y = Int32((uy * Double(InputDevices.absMax)).rounded())
         guard (x, y) != lastAbs else { return }
         lastAbs = (x, y)
-        inputs.tablet.send([(EV.ABS, ABS.X, x), (EV.ABS, ABS.Y, y)])
+        inputs.tablet.send((EV.ABS, ABS.X, x), (EV.ABS, ABS.Y, y))
+    }
+
+    /// Starting point for the next emulated move, or nil to anchor with a jump. A game's blank
+    /// X cursor may mean mouse-look or a self-drawn cursor. In either case use its actual position
+    /// if known, rather than jumping to a corner or assuming it is under the Mac pointer.
+    func guestCursorStart(current: (Int, Int)?, idle: TimeInterval) -> (Int, Int)? {
+        if let current, idle <= Self.reanchorAfterIdle { return current }
+        guard view.cursorTracking, let report = gameCursorReport, report.appid == focusedGame else { return nil }
+        let (w, h) = pointerMap.surface
+        let x = min(max(0, report.x), report.width) * w / report.width
+        let y = min(max(0, report.y), report.height) * h / report.height
+        return (min(x, w - 1), min(y, h - 1))
     }
 
     /// Auto mode: steer the guest cursor onto the host pointer with relative motion.
@@ -1045,39 +1331,52 @@ extension WindowController {
         guard let inputs else { return }
         let target = guestPoint(e)
         let now = Date()
-        if guestCursor == nil || now.timeIntervalSince(lastPointerMotion) > WindowController.reanchorAfterIdle {
+        if let start = guestCursorStart(current: guestCursor, idle: now.timeIntervalSince(lastPointerMotion)) {
+            guestCursor = start
+        } else {
             let (sw, sh) = pointerMap.surface
             let far = -Int32(4 * (max(sw, scanoutSize.0) + max(sh, scanoutSize.1)))
-            inputs.mouse.send([(EV.REL, REL.X, far), (EV.REL, REL.Y, far)])
+            inputs.mouse.send((EV.REL, REL.X, far), (EV.REL, REL.Y, far))
             guestCursor = (0, 0)
         }
         lastPointerMotion = now
         let (cx, cy) = guestCursor!
         let dx = Int32(target.0 - cx), dy = Int32(target.1 - cy)
         guard dx != 0 || dy != 0 else { return }
-        var ev: [(UInt16, UInt16, Int32)] = []
-        if dx != 0 { ev.append((EV.REL, REL.X, dx)) }
-        if dy != 0 { ev.append((EV.REL, REL.Y, dy)) }
-        inputs.mouse.send(ev)
+        sendRel(inputs.mouse, dx, dy)
         guestCursor = target
     }
 
     /// Captured: raw relative motion, one count per host point (also with Retina resolution: games
     /// keep their mouse sensitivity; no acceleration in gamescope).
     func moveRelative(dx: Double, dy: Double) {
-        guard let inputs else { return }
+        guard inputs != nil else { return }
         let fx = dx + relRemainder.0
         let fy = dy + relRemainder.1
         let ix = Int32(fx.rounded(.towardZero)), iy = Int32(fy.rounded(.towardZero))
         relRemainder = (fx - Double(ix), fy - Double(iy))
-        var ev: [(UInt16, UInt16, Int32)] = []
-        if ix != 0 { ev.append((EV.REL, REL.X, ix)) }
-        if iy != 0 { ev.append((EV.REL, REL.Y, iy)) }
-        inputs.mouse.send(ev)
+        relPending = (relPending.0 &+ ix, relPending.1 &+ iy)
+        let wait = relLastSent + Self.relInterval - CACurrentMediaTime()
+        if wait <= 0 { flushRelative(); return }
+        guard !relFlushScheduled else { return }
+        relFlushScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+            self?.relFlushScheduled = false
+            self?.flushRelative()
+        }
+    }
+
+    /// Send the summed captured motion now (before buttons and wheel, so clicks land where aimed).
+    func flushRelative() {
+        guard let inputs, relPending != (0, 0) else { return }
+        let (dx, dy) = relPending
+        relPending = (0, 0)
+        relLastSent = CACurrentMediaTime()
+        sendRel(inputs.mouse, dx, dy)
     }
 
     func pointerMoved(_ e: NSEvent) {
-        updateHostCursor(e)
+        if !captured { updateHostCursor(e) }
         if pauseView.shown || guestAsleep { return }   // nothing reaches a frozen game / sleeping guest
         if captured {
             moveRelative(dx: Double(e.deltaX), dy: Double(e.deltaY))
@@ -1107,8 +1406,9 @@ extension WindowController {
         if !down && swallowedButtons.remove(b) != nil { return }
         if down { userInput() }
         if captured {
+            flushRelative()
             if down ? mouseButtons.insert(b).inserted : mouseButtons.remove(b) != nil {
-                inputs.mouse.send([(EV.KEY, b, down ? 1 : 0)])
+                inputs.mouse.send((EV.KEY, b, down ? 1 : 0))
             }
             return
         }
@@ -1124,17 +1424,17 @@ extension WindowController {
         if usesTablet && InputDevices.tabletButtons.contains(b) {
             if down {
                 moveTablet(e)
-                if tabletButtons.insert(b).inserted { inputs.tablet.send([(EV.KEY, b, 1)]) }
+                if tabletButtons.insert(b).inserted { inputs.tablet.send((EV.KEY, b, 1)) }
             } else if tabletButtons.remove(b) != nil {
-                inputs.tablet.send([(EV.KEY, b, 0)])
+                inputs.tablet.send((EV.KEY, b, 0))
             }
             return
         }
         if down {
             if !usesTablet { moveEmulated(e) }
-            if mouseButtons.insert(b).inserted { inputs.mouse.send([(EV.KEY, b, 1)]) }
+            if mouseButtons.insert(b).inserted { inputs.mouse.send((EV.KEY, b, 1)) }
         } else if mouseButtons.remove(b) != nil {
-            inputs.mouse.send([(EV.KEY, b, 0)])
+            inputs.mouse.send((EV.KEY, b, 0))
         }
     }
 
@@ -1153,6 +1453,7 @@ extension WindowController {
     /// REL_*_HI_RES plus whole REL_WHEEL/REL_HWHEEL notches.
     func sendWheel(hiResY: Double, hiResX: Double) {
         guard let inputs else { return }
+        flushRelative()
         let vy = hiResY + wheelHiRemainder.0
         let vx = hiResX + wheelHiRemainder.1
         let hy = Int32(vy.rounded(.towardZero)), hx = Int32(vx.rounded(.towardZero))

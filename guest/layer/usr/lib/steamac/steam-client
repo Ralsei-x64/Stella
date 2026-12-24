@@ -1,7 +1,7 @@
 #!/bin/bash
 # steamac: prepare the OS's stock RUNSTEAM.sh for the selected Steam client.
-# The Frame client retains the unmodified stock script; Deck and sign-in modes
-# omit only the two Frame-specific arguments from a per-user copy.
+# Deck and sign-in modes omit the two Frame-specific arguments. In a PS VR2
+# setup boot Steam must leave DRM master with Gamescope until the VR restart.
 #
 # --desktop [ARGS]: Desktop Mode's Steam autostart (/usr/lib/steamac/desktop-xdg/
 # autostart/steam.desktop shadows the stock /etc/xdg/autostart/steam.desktop).
@@ -46,9 +46,13 @@ else
 fi
 
 client=""
+vr_args=(-vrdisable)
 read -r -a cmdline < /proc/cmdline || true
 for word in "${cmdline[@]}"; do
-    case "$word" in steamac.steam_client=*) client=${word#steamac.steam_client=} ;; esac
+    case "$word" in
+        steamac.steam_client=*) client=${word#steamac.steam_client=} ;;
+        stella.psvr2=1) vr_args=() ;;
+    esac
 done
 branch=""
 branch_source="steamac.steam_client=$client"
@@ -82,12 +86,13 @@ write_branch() {
 
 if [[ $desktop == 1 ]]; then
     /usr/lib/steamac/mac-clock-format || true
+    /usr/lib/steamac/stage-d3dmetal-tool.py --boot || true
     # The stock autostart's arguments; -deckard only for the Frame client.
     if [[ -n $branch ]]; then
         write_branch
-        exec /usr/bin/steam -silent -vrdisable "$@"
+        exec /usr/bin/steam -silent "${vr_args[@]}" "$@"
     fi
-    exec /usr/bin/steam -silent -vrdisable -deckard "$@"
+    exec /usr/bin/steam -silent "${vr_args[@]}" -deckard "$@"
 fi
 
 signin=0
@@ -116,6 +121,18 @@ if [[ -n $branch || $signin == 1 ]]; then
     trap 'rm -f "$copy"' EXIT
     grep -Ev '^[[:space:]]*-(deckard|vrgamepadui)[[:space:]]*$' "$stock" > "$copy"
     cat "$copy" > "$steamroot/RUNSTEAM.sh"
+fi
+
+if (( ${#vr_args[@]} == 0 )) && [[ -x /opt/steamvr/bin/linuxarm64/vrstartup ]]; then
+    if [[ -e "$XDG_RUNTIME_DIR/stella-frame-active" ]]; then
+        # This script is a service pre-start hook. Set the environment in
+        # the per-user copy that the service actually runs.
+        sed -i '2i export STELLA_PSVR2_DIRECT=1 VR_OVERRIDE=/opt/steamvr VR_PATHREG_OVERRIDE="$HOME/.config/stella/psvr2/openvrpaths.vrpath"' "$steamroot/RUNSTEAM.sh"
+    else
+        # Prevent Steam's HMD watchdog from starting a second compositor
+        # while the normal desktop owns both DRM connectors.
+        sed -i '2i export STEAM_EXTRA_ARGS="-vrdisable ${STEAM_EXTRA_ARGS:-}"' "$steamroot/RUNSTEAM.sh"
+    fi
 fi
 
 if [[ -n $branch ]]; then

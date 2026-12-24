@@ -1,0 +1,479 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: steamac <steamac@local>
+Date: Sun, 4 Oct 2026 00:40:00 +0300
+Subject: [PATCH 12/12] virtio/gpu: resize displays at runtime
+
+Queue a change for the running VM's display with krun_display_resize.
+The launcher sets the initial display size on the GPU device. Once the
+VM is running, a weak reference to its DisplayControl lets the window
+request a new mode without owning the GPU or extending its lifetime.
+
+The GPU worker owns the display list: a request writes the control queue's
+eventfd, and the worker applies every queued resize before processing
+commands (a burst collapses into one notification), sets
+VIRTIO_GPU_EVENT_DISPLAY in events_read and raises a configuration change
+interrupt. Linux then fetches GET_EDID + GET_DISPLAY_INFO again and sends a
+DRM hotplug event. events_clear writes are handled; a display event raised
+after the driver's last events_read survives its clear (the newer
+interrupt re-runs the driver's handler, which must still see it).
+
+The generated EDID follows the new size and physical dimensions. Limit
+each pixel dimension to 8192 and the physical dimensions to 4095 mm.
+
+Scanouts are untouched: the guest keeps its old framebuffer until it sets
+one of the new size, which reconfigures the display backend with the new
+display size through the existing path.
+---
+diff --git a/include/libkrun_steamac_gpu.h b/include/libkrun_steamac_gpu.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3a3848fe94e9a712e256a700f5b4b94df41d8b7e
+--- /dev/null
++++ b/include/libkrun_steamac_gpu.h
+@@ -0,0 +1,18 @@
++#ifndef LIBKRUN_STEAMAC_GPU_H
++#define LIBKRUN_STEAMAC_GPU_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Queue a resize of a display with generated EDID. Returns 0 or a negative errno. */
++int32_t krun_display_resize(uint32_t display_id, uint32_t width, uint32_t height,
++                            uint16_t width_mm, uint16_t height_mm);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/devices/src/virtio/gpu/device.rs b/src/devices/src/virtio/gpu/device.rs
+index 4962707297db0d84ff7e4ca9d3564a401d661b83..758eafbfe7491430ef850afcfd14afb6dee0b8a7 100644
+--- a/src/devices/src/virtio/gpu/device.rs
++++ b/src/devices/src/virtio/gpu/device.rs
+@@ -13,6 +13,8 @@ use super::super::{
+ use super::defs;
+ use super::defs::uapi;
+ use super::defs::uapi::virtio_gpu_config;
++#[cfg(target_os = "macos")]
++use super::runtime::DisplayControl;
+ use super::virtio_gpu::GpuBackendConfig;
+ use super::worker::{Worker, spawn_cursor_drain};
+ use crate::virtio::InterruptTransport;
+@@ -46,6 +48,8 @@ pub struct Gpu<F> {
+     export_table: Option<ExportTable>,
+     num_scanouts: u32,
+     display_backend: Option<F>,
++    #[cfg(target_os = "macos")]
++    display_control: Arc<DisplayControl>,
+     blob_alignment: u32,
+ }
+
+@@ -56,6 +60,10 @@ impl<F: DisplayBackend + 'static> Gpu<F> {
+         display_backend: F,
+         #[cfg(target_os = "macos")] map_sender: Sender<WorkerMessage>,
+     ) -> super::Result<Self> {
++        #[cfg(target_os = "macos")]
++        let display_control = DisplayControl::new(num_scanouts);
++        #[cfg(target_os = "macos")]
++        display_control.register();
+         Ok(Gpu {
+             avail_features: AVAIL_FEATURES,
+             acked_features: 0,
+@@ -68,6 +76,8 @@ impl<F: DisplayBackend + 'static> Gpu<F> {
+             export_table: None,
+             num_scanouts,
+             display_backend: Some(display_backend),
++            #[cfg(target_os = "macos")]
++            display_control,
+             // Blobs are mapped into the guest in host pages, which can be
+             // larger than the guest's (16 KiB on Apple silicon).
+             blob_alignment: unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u32,
+@@ -149,6 +159,13 @@ impl<F: DisplayBackend + 'static> Gpu<F> {
+     */
+ }
+
++#[cfg(target_os = "macos")]
++impl<F> Drop for Gpu<F> {
++    fn drop(&mut self) {
++        self.display_control.unregister();
++    }
++}
++
+ impl<F: DisplayBackend + 'static> VirtioDevice for Gpu<F> {
+     fn avail_features(&self) -> u64 {
+         self.avail_features
+@@ -180,6 +197,13 @@ impl<F: DisplayBackend + 'static> VirtioDevice for Gpu<F> {
+
+     fn read_config(&self, offset: u64, mut data: &mut [u8]) {
+         let config = virtio_gpu_config {
++            #[cfg(target_os = "macos")]
++            events_read: if offset < 4 && !data.is_empty() {
++                self.display_control.read_events()
++            } else {
++                0
++            },
++            #[cfg(not(target_os = "macos"))]
+             events_read: 0,
+             events_clear: 0,
+             num_scanouts: self.num_scanouts,
+@@ -201,6 +225,11 @@ impl<F: DisplayBackend + 'static> VirtioDevice for Gpu<F> {
+     }
+
+     fn write_config(&mut self, offset: u64, data: &[u8]) {
++        #[cfg(target_os = "macos")]
++        if let (4, Ok(clear)) = (offset, <[u8; 4]>::try_from(data)) {
++            self.display_control.clear_events(u32::from_le_bytes(clear));
++            return;
++        }
+         warn!(
+             "gpu: guest driver attempted to write device config (offset={:x}, len={:x})",
+             offset,
+@@ -246,6 +275,9 @@ impl<F: DisplayBackend + 'static> VirtioDevice for Gpu<F> {
+                 .take()
+                 .ok_or(ActivateError::BadActivate)?,
+         );
++        #[cfg(target_os = "macos")]
++        worker.run(backend_config, self.display_control.clone());
++        #[cfg(not(target_os = "macos"))]
+         worker.run(backend_config);
+
+         self.device_state = DeviceState::Activated(mem, interrupt);
+diff --git a/src/devices/src/virtio/gpu/mod.rs b/src/devices/src/virtio/gpu/mod.rs
+index c252a2683e882bbf507b6d9d06c9d5d44d1aec66..c82ce0986bedace7dda23ee6813587d0070468dd 100644
+--- a/src/devices/src/virtio/gpu/mod.rs
++++ b/src/devices/src/virtio/gpu/mod.rs
+@@ -1,5 +1,9 @@
+ mod device;
+ mod protocol;
++#[cfg(target_os = "macos")]
++mod runtime;
++#[cfg(target_os = "macos")]
++pub use runtime::{DisplayControl, DisplayResize};
+ pub(crate) mod virtio_gpu;
+ mod worker;
+
+diff --git a/src/devices/src/virtio/gpu/runtime.rs b/src/devices/src/virtio/gpu/runtime.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c3194bfe5ee3e848b7a41e0e6b42432e8b13029a
+--- /dev/null
++++ b/src/devices/src/virtio/gpu/runtime.rs
+@@ -0,0 +1,188 @@
++use std::sync::{Arc, Mutex, Weak};
++
++use utils::eventfd::EventFd;
++
++use crate::display::{DisplayInfo, DisplayInfoEdid, PhysicalSize};
++
++const DISPLAY_EVENT: u32 = 1;
++
++#[derive(Clone, Copy, Debug)]
++pub struct DisplayResize {
++    pub display_id: u32,
++    pub width: u32,
++    pub height: u32,
++    pub width_mm: u16,
++    pub height_mm: u16,
++}
++
++impl DisplayResize {
++    pub(super) fn apply(self, display: &mut DisplayInfo) -> bool {
++        let DisplayInfoEdid::Generated(params) = &mut display.edid else {
++            return false;
++        };
++        let physical_size = PhysicalSize::DimensionsMillimeters(self.width_mm, self.height_mm);
++        let changed = display.width != self.width
++            || display.height != self.height
++            || params.physical_size != physical_size;
++        display.width = self.width;
++        display.height = self.height;
++        params.physical_size = physical_size;
++        changed
++    }
++
++    fn valid_size(self) -> bool {
++        (1..=8192).contains(&self.width)
++            && (1..=8192).contains(&self.height)
++            && self.width_mm <= 4095
++            && self.height_mm <= 4095
++    }
++}
++
++#[derive(Default)]
++struct DisplayEvents {
++    pending: bool,
++    raised: u64,
++    seen: u64,
++}
++
++struct DisplayRequest {
++    resizable: bool,
++    pending: Option<DisplayResize>,
++}
++
++pub struct DisplayControl {
++    requests: Mutex<Box<[DisplayRequest]>>,
++    waker: Mutex<Option<EventFd>>,
++    events: Mutex<DisplayEvents>,
++}
++
++// Hypervisor.framework supports a single VM per process. The device owns
++// registration and clears it before a subsequent SteamAC launch can use it.
++static DISPLAY_CONTROL: Mutex<Weak<DisplayControl>> = Mutex::new(Weak::new());
++
++impl DisplayControl {
++    pub(super) fn new(num_scanouts: u32) -> Arc<Self> {
++        Arc::new(Self {
++            requests: Mutex::new(
++                (0..num_scanouts)
++                    .map(|_| DisplayRequest {
++                        resizable: true,
++                        pending: None,
++                    })
++                    .collect(),
++            ),
++            waker: Mutex::new(None),
++            events: Mutex::default(),
++        })
++    }
++
++    pub(super) fn register(self: &Arc<Self>) {
++        *DISPLAY_CONTROL.lock().unwrap() = Arc::downgrade(self);
++    }
++
++    pub(super) fn unregister(self: &Arc<Self>) {
++        let mut registered = DISPLAY_CONTROL.lock().unwrap();
++        if registered.as_ptr() == Arc::as_ptr(self) {
++            *registered = Weak::new();
++        }
++    }
++
++    pub fn current() -> Option<Arc<Self>> {
++        DISPLAY_CONTROL.lock().unwrap().upgrade()
++    }
++
++    pub fn request_resize(&self, resize: DisplayResize) -> i32 {
++        let mut requests = self.requests.lock().unwrap();
++        let Some(request) = requests.get_mut(resize.display_id as usize) else {
++            return -libc::EINVAL;
++        };
++        if !request.resizable || !resize.valid_size() {
++            return -libc::EINVAL;
++        }
++
++        request.pending = Some(resize);
++        drop(requests);
++        if let Some(waker) = self.waker.lock().unwrap().as_ref()
++            && let Err(e) = waker.write(1)
++        {
++            error!("Failed to wake the gpu worker for a display resize: {e:?}");
++            return -libc::EIO;
++        }
++        0
++    }
++
++    pub(super) fn set_waker(&self, waker: EventFd) {
++        *self.waker.lock().unwrap() = Some(waker);
++    }
++
++    pub(super) fn set_display_info(&self, displays: &[DisplayInfo]) {
++        for (request, display) in self.requests.lock().unwrap().iter_mut().zip(displays) {
++            request.resizable = matches!(display.edid, DisplayInfoEdid::Generated(_));
++        }
++    }
++
++    pub(super) fn apply_resizes(&self, displays: &mut [DisplayInfo]) -> bool {
++        let mut changed = false;
++        for (request, display) in self.requests.lock().unwrap().iter_mut().zip(displays) {
++            if let Some(resize) = request.pending.take() {
++                changed |= resize.apply(display);
++            }
++        }
++        changed
++    }
++
++    pub(super) fn raise_event(&self) {
++        let mut events = self.events.lock().unwrap();
++        events.pending = true;
++        events.raised = events.raised.wrapping_add(1);
++    }
++
++    pub(super) fn read_events(&self) -> u32 {
++        let mut events = self.events.lock().unwrap();
++        events.seen = events.raised;
++        u32::from(events.pending) * DISPLAY_EVENT
++    }
++
++    pub(super) fn clear_events(&self, clear: u32) {
++        let mut events = self.events.lock().unwrap();
++        if clear & DISPLAY_EVENT != 0 && events.seen == events.raised {
++            events.pending = false;
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn newest_resize_is_applied_and_new_events_survive_old_acknowledgments() {
++        let control = DisplayControl::new(1);
++        for width in [4096, 5120, 8193] {
++            let resize = DisplayResize {
++                display_id: 0,
++                width,
++                height: 1440,
++                width_mm: 500,
++                height_mm: 300,
++            };
++            assert_eq!(
++                control.request_resize(resize),
++                if width == 8193 { -libc::EINVAL } else { 0 }
++            );
++        }
++        let mut display = DisplayInfo::default();
++        let displays = std::slice::from_mut(&mut display);
++        assert!(control.apply_resizes(displays));
++        assert!(!control.apply_resizes(displays));
++        assert_eq!((display.width, display.height), (5120, 1440));
++
++        control.raise_event();
++        assert_eq!(control.read_events(), DISPLAY_EVENT);
++        control.raise_event();
++        control.clear_events(DISPLAY_EVENT);
++        assert_eq!(control.read_events(), DISPLAY_EVENT);
++        control.clear_events(DISPLAY_EVENT);
++        assert_eq!(control.read_events(), 0);
++    }
++}
+diff --git a/src/devices/src/virtio/gpu/virtio_gpu.rs b/src/devices/src/virtio/gpu/virtio_gpu.rs
+index 65e1ae1a5158249f33d4d67ae9328b154dcb22bc..6cae6099fff04514dace43d16b903e16b27ca3fd 100644
+--- a/src/devices/src/virtio/gpu/virtio_gpu.rs
++++ b/src/devices/src/virtio/gpu/virtio_gpu.rs
+@@ -919,6 +919,11 @@ impl<B: DisplayContext> VirtioGpu<B> {
+         Ok(OkNoData)
+     }
+
++    #[cfg(target_os = "macos")]
++    pub(super) fn displays_mut(&mut self) -> &mut [DisplayInfo] {
++        &mut self.displays
++    }
++
+     pub fn display_info(&self) -> VirtioGpuResult {
+         let display_info = self
+             .displays
+diff --git a/src/devices/src/virtio/gpu/worker.rs b/src/devices/src/virtio/gpu/worker.rs
+index 72d20fd2d70ff60b476fdef0bb179091264035b7..41185d94931dfeff534d8aa13bc174cb87a86004 100644
+--- a/src/devices/src/virtio/gpu/worker.rs
++++ b/src/devices/src/virtio/gpu/worker.rs
+@@ -21,6 +21,8 @@ use super::super::{DeviceQueue, GpuError, Queue as VirtQueue};
+ use super::protocol::{
+     GpuCommand, GpuResponse, VirtioGpuResult, virtio_gpu_ctrl_hdr, virtio_gpu_mem_entry,
+ };
++#[cfg(target_os = "macos")]
++use super::runtime::DisplayControl;
+ use super::virtio_gpu::{GpuBackendConfig, VirtioGpu};
+ use crate::virtio::fs::ExportTable;
+ use crate::virtio::gpu::protocol::{VIRTIO_GPU_FLAG_FENCE, VIRTIO_GPU_FLAG_INFO_RING_IDX};
+@@ -113,14 +115,30 @@ impl<F: DisplayBackend + 'static> Worker<F> {
+         }
+     }
+
+-    pub fn run(self, backend_config: GpuBackendConfig) {
++    pub fn run(
++        self,
++        backend_config: GpuBackendConfig,
++        #[cfg(target_os = "macos")] display_control: Arc<DisplayControl>,
++    ) {
++        #[cfg(target_os = "macos")]
++        display_control.set_waker(self.control_evt.try_clone().unwrap());
+         thread::Builder::new()
+             .name("gpu worker".into())
+-            .spawn(|| self.work(backend_config))
++            .spawn(|| {
++                self.work(
++                    backend_config,
++                    #[cfg(target_os = "macos")]
++                    display_control,
++                )
++            })
+             .unwrap();
+     }
+
+-    fn work(mut self, backend_config: GpuBackendConfig) {
++    fn work(
++        mut self,
++        backend_config: GpuBackendConfig,
++        #[cfg(target_os = "macos")] display_control: Arc<DisplayControl>,
++    ) {
+         let mut virtio_gpu = VirtioGpu::new(
+             self.mem.clone(),
+             self.control_queue.clone(),
+@@ -132,12 +150,24 @@ impl<F: DisplayBackend + 'static> Worker<F> {
+             self.num_scanouts,
+             &mut self.display_backend,
+         );
++        #[cfg(target_os = "macos")]
++        {
++            display_control.set_display_info(virtio_gpu.displays_mut());
++            display_control.apply_resizes(virtio_gpu.displays_mut());
++        }
+
+         loop {
+             if let Err(e) = self.control_evt.read() {
+                 error!("Failed to read control_evt: {e:?}");
+                 continue;
+             }
++            #[cfg(target_os = "macos")]
++            if display_control.apply_resizes(virtio_gpu.displays_mut()) {
++                display_control.raise_event();
++                if let Err(e) = self.interrupt.try_signal_config_change() {
++                    error!("Error signaling display change: {e:?}");
++                }
++            }
+             if self.process_queue(&mut virtio_gpu, &self.control_queue.clone())
+                 && let Err(e) = self.interrupt.try_signal_used_queue()
+             {
+diff --git a/src/libkrun/src/lib.rs b/src/libkrun/src/lib.rs
+index 314cfb777c10a3a3f76b8d99922b346529fd8ab4..173185ff7cde437dfd3c7c731922bed64b02386a 100644
+--- a/src/libkrun/src/lib.rs
++++ b/src/libkrun/src/lib.rs
+@@ -20,6 +20,9 @@ pub use api::*;
+
+ pub(crate) mod vmm;
+
++#[cfg(all(feature = "gpu", target_os = "macos"))]
++mod steamac_gpu;
++
+ #[cfg(feature = "ffi")]
+ ffier::generate_bridge!(
+     local = __ffier_krun_metadata,
+diff --git a/src/libkrun/src/steamac_gpu.rs b/src/libkrun/src/steamac_gpu.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1dabe7d8c54da28583219246ba17fc1d1ff7557f
+--- /dev/null
++++ b/src/libkrun/src/steamac_gpu.rs
+@@ -0,0 +1,21 @@
++use devices::virtio::gpu::{DisplayControl, DisplayResize};
++
++#[unsafe(no_mangle)]
++pub extern "C" fn krun_display_resize(
++    display_id: u32,
++    width: u32,
++    height: u32,
++    width_mm: u16,
++    height_mm: u16,
++) -> i32 {
++    let Some(control) = DisplayControl::current() else {
++        return -libc::ENODEV;
++    };
++    control.request_resize(DisplayResize {
++        display_id,
++        width,
++        height,
++        width_mm,
++        height_mm,
++    })
++}

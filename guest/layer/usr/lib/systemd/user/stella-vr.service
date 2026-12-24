@@ -1,0 +1,12 @@
+[Unit]
+Description=Stella VR setup and SteamVR launch
+ConditionKernelCommandLine=stella.psvr2=1
+PartOf=gamescope-session.target plasma-session.target
+After=gamescope-session.service
+
+[Service]
+ExecStart=/usr/lib/steamac/stella-vr
+Slice=session.slice
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=3

@@ -1,0 +1,172 @@
+From: steamac <steamac@local>
+Subject: [PATCH] virtio-gpu: keep short POSIX SHM and page alignment handling
+
+libkrun 2.0.0 maps blobs in the shared-memory window with map_placed or
+a fixed mmap. Keep the upstream placement and require whole host pages
+on macOS. Back any short POSIX SHM file's remaining pages with anonymous
+zeros so neither Hypervisor.framework nor the guest can access past EOF.
+---
+ src/devices/src/virtio/gpu/virtio_gpu.rs | 81 ++++++++++++++++++++++--
+ 1 file changed, 74 insertions(+), 7 deletions(-)
+
+diff --git a/src/devices/src/virtio/gpu/virtio_gpu.rs b/src/devices/src/virtio/gpu/virtio_gpu.rs
+index 7559a004..3a93b207 100644
+--- a/src/devices/src/virtio/gpu/virtio_gpu.rs
++++ b/src/devices/src/virtio/gpu/virtio_gpu.rs
+@@ -946,6 +946,19 @@ impl<B: DisplayContext> VirtioGpu<B> {
+         )
+         .ok_or(ErrUnspec)?;
+
++        #[cfg(target_os = "macos")]
++        // Mapping a partial host page would replace part of the next blob.
++        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
++        #[cfg(target_os = "macos")]
++        if resource.size == 0
++            || !resource.size.is_multiple_of(page_size)
++            || !addr.is_multiple_of(page_size)
++            || !guest_addr.is_multiple_of(page_size)
++        {
++            error!("resource {resource_id}: blob mapping is not host page aligned");
++            return Err(ErrUnspec);
++        }
++
+         debug!(
+             "mapping resource {resource_id}: addr={addr:x}, size={}",
+             resource.size
+@@ -976,14 +989,49 @@ impl<B: DisplayContext> VirtioGpu<B> {
+
+         // map_placed maps read/write and can use the native buffer's full size.
+         // Check the backing size before letting the renderer place it in the window.
++        let file_size = fstat(fd)
++            .ok()
++            .and_then(|stat| u64::try_from(stat.st_size).ok());
+         let placed = prot == (libc::PROT_READ | libc::PROT_WRITE)
+-            && fstat(fd).is_ok_and(|stat| u64::try_from(stat.st_size) == Ok(resource.size))
++            && file_size == Some(resource.size)
+             && self.rutabaga.map_placed(resource_id, addr).is_ok();
+         if !placed {
++            let file_len = resource.size;
++            #[cfg(target_os = "macos")]
++            let file_len = if mesa_handle.handle_type == RUTABAGA_HANDLE_TYPE_MEM_SHM {
++                let file_len = file_len.min(file_size.ok_or(ErrUnspec)?) / page_size * page_size;
++                if file_len == 0 {
++                    error!("resource {resource_id}: SHM fd contains no full host page");
++                    return Err(ErrUnspec);
++                }
++                if file_len < resource.size {
++                    log::warn!(
++                        "resource {resource_id}: SHM fd holds {file_len} bytes, blob is {}",
++                        resource.size
++                    );
++                    // Reserve a zero-filled tail rather than mapping beyond the SHM object.
++                    let tail = unsafe {
++                        libc::mmap(
++                            (addr + file_len) as *mut libc::c_void,
++                            (resource.size - file_len) as usize,
++                            prot,
++                            libc::MAP_FIXED | libc::MAP_PRIVATE | libc::MAP_ANON,
++                            -1,
++                            0,
++                        )
++                    };
++                    if tail == libc::MAP_FAILED {
++                        return Err(ErrUnspec);
++                    }
++                }
++                file_len
++            } else {
++                file_len
++            };
+             let ret = unsafe {
+                 libc::mmap(
+                     addr as *mut libc::c_void,
+-                    resource.size as usize,
++                    file_len as usize,
+                     prot,
+                     libc::MAP_SHARED | libc::MAP_FIXED,
+                     fd.as_raw_fd(),
+@@ -991,6 +1039,10 @@ impl<B: DisplayContext> VirtioGpu<B> {
+                 )
+             };
+             if ret == libc::MAP_FAILED {
++                #[cfg(target_os = "macos")]
++                if file_len < resource.size {
++                    let _ = Self::release_blob_placement(addr, resource.size);
++                }
+                 error!(
+                     "failed to mmap resource in shm region(handle_type={:#x})",
+                     mesa_handle.handle_type
+@@ -1096,7 +1148,9 @@ fn checked_blob_map_addr(base: u64, offset: u64, size: u64, shm_size: u64) -> Op
+     if offset.checked_add(size)? > shm_size {
+         return None;
+     }
+-    base.checked_add(offset)
++    let addr = base.checked_add(offset)?;
++    addr.checked_add(size)?;
++    Some(addr)
+ }
+
+ #[cfg(test)]
+@@ -1125,11 +1179,11 @@ mod test {
+         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+         let offset = page_size as u64;
+         let guest_base = GuestAddress(0);
+-        let memory = GuestMemoryMmap::<()>::from_ranges(&[(guest_base, 2 * page_size)]).unwrap();
++        let memory = GuestMemoryMmap::<()>::from_ranges(&[(guest_base, 3 * page_size)]).unwrap();
+         let mut shm_region = VirtioShmRegion {
+             host_addr: memory.get_host_address(guest_base).unwrap() as u64,
+             guest_addr: 0,
+-            size: 2 * page_size,
++            size: 3 * page_size,
+         };
+         let (map_sender, map_receiver) = unbounded();
+         let mut gpu = VirtioGpu {
+@@ -1164,6 +1218,9 @@ mod test {
+         )
+         .unwrap();
+
++        // The renderer's fd remains one page when the guest requests a larger mapping.
++        let blob_size = 2 * page_size as u64;
++        gpu.resources.get_mut(&1).unwrap().size = blob_size;
+         let worker = thread::spawn(move || {
+             let complete_map = || {
+                 let WorkerMessage::GpuAddMapping(reply, _, guest_addr, size, true) =
+@@ -1172,7 +1229,7 @@ mod test {
+                     panic!("expected a writable GPU mapping request");
+                 };
+                 assert_eq!(guest_addr, offset);
+-                assert_eq!(size, page_size as u64);
++                assert_eq!(size, blob_size);
+                 reply.send(true).unwrap();
+             };
+             let complete_unmap = |success| {
+@@ -1182,7 +1239,7 @@ mod test {
+                     panic!("expected a GPU unmap request");
+                 };
+                 assert_eq!(guest_addr, offset);
+-                assert_eq!(size, page_size as u64);
++                assert_eq!(size, blob_size);
+                 reply.send(success).unwrap();
+             };
+
+@@ -1194,10 +1251,20 @@ mod test {
+             complete_unmap(true);
+         });
+
++        assert!(matches!(
++            gpu.resource_map_blob(1, &shm_region, 1),
++            Err(ErrUnspec)
++        ));
+         assert!(matches!(
+             gpu.resource_map_blob(1, &shm_region, offset),
+             Ok(OkMapInfo { .. })
+         ));
++        // The second page must be anonymous, with no access past the SHM file's end.
++        let tail = (shm_region.host_addr + offset + page_size as u64) as *mut u8;
++        unsafe {
++            assert_eq!(tail.read_volatile(), 0);
++            tail.write_volatile(42);
++        }
+         assert!(matches!(
+             gpu.resource_map_blob(1, &shm_region, 0),
+             Err(ErrInvalidParameter)

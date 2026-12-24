@@ -36,6 +36,15 @@
 #             last pointer callback. Upstream reports the wrapped position only, so a buffer
 #             completed while the guest was busy looks like no progress (pcm_indirect and the
 #             PCM core both lose it) and playback stalls for good with a full buffer.
+#   0008      power supply: mirror Stella's Mac battery and AC status in the guest.
+#   0009      drm/virtio: advertise variable refresh to gamescope. With VRR enabled,
+#             complete flips on arrival, limited to the mode's maximum refresh rate.
+#             Port of fxgl/steamac b05e424fe5e1 (upstream patch 0008).
+#   0010      drm/edid: reserve the PS VR2 connector for the guest VR compositor.
+#   0011      usbip: keep the scatterlist hint on the wire when cancelling large transfers.
+#   0012      sched/idle, arm64: if most recent idle periods were short, poll briefly
+#             before WFI to avoid an IPI and a host thread wakeup (idle_poll_us=,
+#             default 0 = off). idle_poll_cpus= caps concurrent pollers (0 = no cap).
 #   Not taken from libkrunfw: 0018 fence passing (claims feature bit 5 = BLOB_ALIGNMENT),
 #   0003-0012 vsock dgram/TSI (we use virtio-net), 0019 compat input (muvm-specific),
 #   0023 hard-coded 64K placement (superseded by 0001).
@@ -77,7 +86,8 @@ if ! echo "$KSHA256  $tarball" | shasum -a 256 -c - > /dev/null 2>&1; then
 	mv "$tarball.part" "$tarball"
 fi
 
-docker build --platform linux/arm64 -q -t "$IMAGE" "$here" > /dev/null
+docker build --platform linux/arm64 -q -t "$IMAGE" \
+    -f "$root/docker/steamac.kernel.Dockerfile" "$root/docker" > /dev/null
 docker volume create "$VOLUME" > /dev/null
 
 docker run --rm --platform linux/arm64 \

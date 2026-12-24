@@ -12,11 +12,15 @@ import Synchronization
 ///           distribution and libkrun's per-flush copy into our frame (alloc_frame -> present_frame)
 ///   shown   new frames on screen: each drawable is shown at the first display refresh after its
 ///           command buffer completed (displaySyncEnabled), and never at the same refresh as the
-///           previous one. The refresh grid comes from the view's CADisplayLink: macOS 15 reports
-///           MTLDrawable.presentedTime 0 for nearly every drawable, so it cannot be used.
+///           previous one (or, with even pacing, before its minimum on-screen time has passed).
+///           The refresh grid comes from the view's CADisplayLink, so this estimate works where
+///           MTLDrawable.presentedTime is 0 (macOS 15, for nearly every drawable).
 ///           Interval distribution, refreshes per frame (`vsyncs 2:1194 3:4` = 1194 frames held for
 ///           2 refreshes, 4 for 3), flush -> screen latency, flushes replaced in the mailbox before
 ///           the main thread took them, main-thread upload and nextDrawable waits.
+///   presented  MTLDrawable.presentedTime where macOS reports it (`zero=` counts drawables without
+///           one): interval between frames, wait from render completion to the screen, and phase
+///           against the CADisplayLink grid (constant on a fixed refresh, spread with Adaptive-Sync).
 ///
 /// Intervals over 25 ms (more than 1.5 frames at 60 Hz) and 50 ms are the visible stutters.
 final class PerfStats {
@@ -42,6 +46,14 @@ final class PerfStats {
     private var lastShown: CFTimeInterval = 0
     private var vsyncBase: CFTimeInterval = 0
     private var vsyncPeriod: CFTimeInterval = 0
+    /// Renderer.minimumFrameDuration, for the on-screen estimate.
+    private var minimumFrameDuration: CFTimeInterval = 0
+    /// Real presentation (MTLDrawable.presentedTime) since the last report.
+    private var presentedZero = 0
+    private var presentedTimes: [CFTimeInterval] = []
+    private var presentedIntervalMs: [Double] = []
+    private var presentWaitMs: [Double] = []
+    private var presentPhaseMs: [Double] = []
     private var timer: DispatchSourceTimer?
     private var displayLink: CADisplayLink?
     private let linkTarget = LinkTarget()
@@ -130,6 +142,23 @@ final class PerfStats {
         return t
     }
 
+    func setMinimumFrameDuration(_ d: CFTimeInterval) { locked { minimumFrameDuration = d } }
+
+    /// Metal presented handler: `at` = MTLDrawable.presentedTime (0 = not reported or dropped).
+    func presented(at: CFTimeInterval, completedAt: CFTimeInterval) {
+        locked {
+            guard at > 0 else { presentedZero += 1; return }
+            if completedAt > 0 { presentWaitMs.append((at - completedAt) * 1000) }
+            if let last = presentedTimes.last { presentedIntervalMs.append((at - last) * 1000) }
+            presentedTimes.append(at)
+            if presentedTimes.count > 2 { presentedTimes.removeFirst(presentedTimes.count - 2) }
+            if vsyncPeriod > 0 {
+                var phase = (at - vsyncBase).truncatingRemainder(dividingBy: vsyncPeriod)
+                if phase < 0 { phase += vsyncPeriod }
+                presentPhaseMs.append(phase * 1000)
+            }
+        }
+    }
     func uploaded(ms: Double) { locked { uploadMs.append(ms) } }
     func waitedForDrawable(ms: Double) { locked { drawableWaitMs.append(ms) } }
 
@@ -144,6 +173,12 @@ final class PerfStats {
                 if prev > 0 {
                     // One new drawable per refresh at most: a second one waits for the next.
                     if shown < prev + vsyncPeriod / 2 { shown = prev + vsyncPeriod }
+                    // Presented with a minimum duration: not before the previous one has been on
+                    // screen that long, at the first refresh after it.
+                    if minimumFrameDuration > 0, shown < prev + minimumFrameDuration {
+                        let steps = ((prev + minimumFrameDuration - vsyncBase) / vsyncPeriod).rounded(.up)
+                        shown = vsyncBase + steps * vsyncPeriod
+                    }
                     let refreshes = Int(((shown - prev) / vsyncPeriod).rounded())
                     refreshesPerFrame[refreshes, default: 0] += 1
                 }
@@ -188,6 +223,22 @@ final class PerfStats {
         line += " replaced=\(max(0, flushes.count - took))"
         line += " upload avg/max=\(PerfStats.avgMax(up)) drawable-wait max=\(PerfStats.f(wait.max() ?? 0))"
         log(line)
+        // Real presentation: wait = completion -> on screen, phase = position in the CADisplayLink
+        // refresh grid. A fixed refresh spreads waits over a refresh and keeps one phase; a
+        // variable refresh following the frames keeps waits short and lets the phase drift.
+        var pZero = 0, pInt: [Double] = [], pWait: [Double] = [], pPhase: [Double] = []
+        locked {
+            swap(&pZero, &presentedZero); swap(&pInt, &presentedIntervalMs)
+            swap(&pWait, &presentWaitMs); swap(&pPhase, &presentPhaseMs)
+        }
+        if !pInt.isEmpty || pZero > 0 {
+            func p3(_ v: [Double]) -> String {
+                "\(PerfStats.f(PerfStats.pct(v, 5)))/\(PerfStats.f(PerfStats.pct(v, 50)))/\(PerfStats.f(PerfStats.pct(v, 95)))"
+            }
+            log("perf: presented n=\(pInt.count) zero=\(pZero) interval p5/p50/p95=\(p3(pInt))"
+                + " wait p5/p50/p95=\(p3(pWait)) phase p5/p50/p95=\(p3(pPhase))"
+                + " (refresh \(refresh > 0 ? String(format: "%.2f ms", refresh * 1000) : "?"))")
+        }
     }
 
     private static func f(_ v: Double) -> String { String(format: "%.1f", v) }
@@ -219,6 +270,7 @@ final class VMMemoryDiagnostics: @unchecked Sendable {
     private let lock = NSLock()
     private var timer: DispatchSourceTimer?
     private var samples: [String] = []
+    private var guest: (at: TimeInterval, counters: String)?
     private let device = MTLCreateSystemDefaultDevice()
     private let regionDiagnostics = MemoryRegionDiagnostics()
     private var instrumentation = MetalInstrumentation()
@@ -229,6 +281,28 @@ final class VMMemoryDiagnostics: @unchecked Sendable {
     }()
 
     private init() { samples.reserveCapacity(12) }
+
+    /// Only known numeric fields from fx.progress may enter crash diagnostics.
+    func guestMemory(_ line: String) {
+        let fields = line.split(separator: " ")
+        guard fields.count == 5 else { return }
+        var counters = ""
+        for (field, key) in zip(fields.dropFirst(), ["free", "available", "cached", "anon"]) {
+            let pair = field.split(separator: "=", maxSplits: 1)
+            guard pair.count == 2, pair[0] == key, let value = UInt64(pair[1]) else { return }
+            counters += " guest-\(key)=\(value)"
+        }
+        lock.withLock { guest = (CACurrentMediaTime(), counters) }
+    }
+
+    static func readVMInfo(_ info: inout task_vm_info_data_t) -> kern_return_t {
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        return withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+    }
 
     func start() {
         lock.lock()
@@ -243,8 +317,10 @@ final class VMMemoryDiagnostics: @unchecked Sendable {
 
     func history() -> String {
         lock.lock(); defer { lock.unlock() }
-        return "VM memory snapshots (MiB; overlapping logical categories, not additive):\n"
-            + samples.joined(separator: "\n")
+        // The combined GPU report has a hard size cap. Preserve the sample
+        // nearest the failure, not the one from two minutes before it.
+        return "VM memory snapshots (newest first; MiB; overlapping categories, not additive):\n"
+            + samples.reversed().joined(separator: "\n")
     }
 
     private func sample() {
@@ -254,26 +330,32 @@ final class VMMemoryDiagnostics: @unchecked Sendable {
         }
         let host = CrashReporting.HostMemory.current()
         var info = task_vm_info_data_t()
-        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
-        let result = withUnsafeMutablePointer(to: &info) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
-            }
-        }
+        let result = Self.readVMInfo(&info)
         var line = "t=\(Int(ProcessInfo.processInfo.systemUptime))"
         if result == KERN_SUCCESS {
             line += " footprint=\(info.phys_footprint >> 20) resident=\(info.resident_size >> 20)"
                 + " internal=\(info.internal >> 20) compressed=\(info.compressed >> 20)"
                 + " external=\(info.external >> 20) reusable=\(info.reusable >> 20)"
-            if let regions = regionDiagnostics.sample(footprint: info.phys_footprint, hostPressure: host.pressure) {
-                line += " " + regions
-            }
+                + " device=\(info.device >> 20) graphics=\(info.ledger_tag_graphics_footprint >> 20)"
+                + " graphics-compressed=\(info.ledger_tag_graphics_footprint_compressed >> 20)"
+                + " vm-regions=\(info.region_count)"
+            line += " footprint-peak=\(info.ledger_phys_footprint_peak >> 20)"
         } else {
             line += " task-info-error=\(result)"
         }
         var malloc = malloc_statistics_t()
         malloc_zone_statistics(nil, &malloc)
         line += " malloc-in-use=\(malloc.size_in_use >> 20) malloc-allocated=\(malloc.size_allocated >> 20)"
+        if let counts = ShaderCompileMonitor.driverActivity(includeBackground: true) {
+            line += " kk-pending=\(counts.pending) kk-compiled=\(counts.done)"
+        }
+        if let pool = ShaderCompileMonitor.compileMemory() { line += " " + pool }
+        if let guest = lock.withLock({ guest }), CACurrentMediaTime() - guest.at < 20 {
+            line += guest.counters
+        }
+        if let peak = ShaderCompileMonitor.commandStoragePeak() {
+            line += " kk-command-peak=\(peak >> 20)"
+        }
         if let device {
             line += " metal-allocated=\(device.currentAllocatedSize >> 20)"
                 + " metal-recommended=\(device.recommendedMaxWorkingSetSize >> 20)"
@@ -289,6 +371,12 @@ final class VMMemoryDiagnostics: @unchecked Sendable {
         line += " host-pressure=\(host.pressure) host-available-pct=\(host.availablePercent.map(String.init) ?? "?")"
             + " host-swap-used=\(host.swapUsed.map { String($0 >> 20) } ?? "?")"
             + " host-swap-total=\(host.swapTotal.map { String($0 >> 20) } ?? "?")"
+        // Capture the quick counters together before walking thousands of mappings.
+        if result == KERN_SUCCESS,
+           let regions = regionDiagnostics.sample(footprint: info.phys_footprint, hostPressure: host.pressure,
+                                                   regionCount: Int(info.region_count)) {
+            line += " " + regions
+        }
         lock.lock()
         if samples.count == 12 { samples.removeFirst() }
         samples.append(line)

@@ -90,12 +90,19 @@ struct Options {
         WindowController.guestSize(points: CGSize(width: displayWidth, height: displayHeight), scale: pixelScale)
     }
     var refreshRate = 60
+    var matchDisplay = false
+    var bluetoothMicrophone = false
     var dpi: Int?
     var displayMM: (Int, Int)?
     var selftestOverlay = false
+    var overlayPreview = false
     var selftestStall = false
     var selftestPill = false
     var headless = false
+    var psvr2 = false
+    var frameVRBoot: Bool {
+        psvr2 && cmdline.split(separator: " ").contains("stella.frame_vr=1")
+    }
     var logFile: String?
     var network = true
     var lanRemotePlay = false
@@ -104,6 +111,11 @@ struct Options {
     var selftestPointer = false
     var selftestGameLayers = false
     var sound = true
+    /// Pages the guest reports free (virtio-balloon free page reporting) are replaced with fresh
+    /// memory, which gives them back to macOS (VM.swift). --no-free-page-replace madvise()s them.
+    var freePageReplace = true
+    /// SteamOS drops its page cache under host memory pressure with no game running (MemoryReclaim).
+    var memoryReclaim = true
     var sshPort = 2222
     /// Steam client of this boot (kernel cmdline `steamac.steam_client=`).
     var steamClient = LauncherSettings.SteamClient.deck
@@ -114,17 +126,23 @@ struct Options {
     /// Experimental wmtr context type: its executor library (STEAMAC_WMTR_LIB, set by VM.start
     /// with STEAMAC_WMTR=1); nil = off.
     var wmtrLibrary: String?
+    var gptk: GPTK?
     var shmMiB = 8192
     var gpuFlags: UInt32? = nil
     var gvproxyPath: String?
     var frameDumpPath = "steamac-frame.png"
     var mouseMode: MouseMode = .auto
-    var cursorScaleHeight: Int {
-        let prefix = "steamac.cursor_scale_height="
-        let word = cmdline.split(separator: " ").last { $0.hasPrefix(prefix) }
-        let value = word?.dropFirst(prefix.count) ?? ""
-        return LauncherSettings.CursorSize.allCases.first { String($0.scaleHeight) == value }?.scaleHeight
-            ?? LauncherSettings.CursorSize.small.scaleHeight
+    private static let cursorScalePrefix = "steamac.cursor_scale_height="
+    private var cursorScaleOverride: String? {
+        // Match gamescope-session: ASCII space, tab and newline, with the last assignment winning.
+        cmdline.unicodeScalars.split { $0 == " " || $0 == "\t" || $0 == "\n" }
+            .last { $0.starts(with: Self.cursorScalePrefix.unicodeScalars) }
+            .map { String($0) }
+    }
+    var cursorSize: LauncherSettings.CursorSize {
+        guard let value = cursorScaleOverride?.dropFirst(Self.cursorScalePrefix.count),
+              let height = Int(value), value == String(height) else { return .standard }
+        return LauncherSettings.CursorSize(rawValue: height) ?? .standard
     }
     var controlFifo: String?
     var autoCapture: Bool?
@@ -151,6 +169,9 @@ struct Options {
     var createDisk: String?
     /// --grow-disk PATH --home-gib N (no VM): enlarge an existing disk, never shrink.
     var growDisk: String?
+    /// --shrink-disk PATH --home-gib N (no VM): shrink home capacity (FS must already fit, or
+    /// use Settings Shrink Disk… for the initramfs pass).
+    var shrinkDisk: String?
     var createBranch: String?
     var createHomeGiB = DiskLayout.defaultHomeGiB
     var createPassword: String?
@@ -173,16 +194,18 @@ struct Options {
     static let usage = """
     usage: steamac-vm --kernel PATH [--initrd PATH] [--cmdline STR] --disk PATH[:ro] ... [--share DIR [--share-mount PATH] | --no-share]
                       [--share-library | --no-share-library]
-                      [--cpus N] [--mem MiB] [--display WxH] [--refresh HZ] [--headless]
+                      [--cpus N] [--mem MiB] [--display WxH] [--refresh HZ|match] [--headless] [--psvr2 | --no-psvr2]
                       [--log FILE] [--no-net] [--no-sound] [--ssh-port PORT | --no-ssh] [--shm-mib MiB]
                       [--gpu-flags HEX] [--gvproxy PATH] [--frame-dump PNG]
                       [--mouse auto|tablet|capture] [--no-gamepad] [--pad auto|xbox360|dualsense|dualshock4|steamcontroller]
                       [--krun-log-level 0-5] [--perf-stats]
                       [--no-crash-reports] [--steam-client frame|deck|deckbeta]
                       [--vulkan-driver moltenvk|kosmickrisp] [--lan-remote-play | --no-lan-remote-play]
-                      [--wmtr-lib PATH | --no-wmtr]
+                      [--wmtr-lib PATH | --no-wmtr] [--gptk PATH | --no-gptk] [--no-free-page-replace]
+                      [--no-memory-reclaim]
            steamac-vm --selftest-display [--headless] [--selftest-out DIR] [--display WxH]
            steamac-vm --selftest-overlay [--selftest-out DIR] [--display WxH]
+           steamac-vm --overlay-preview [--display WxH]
            steamac-vm --selftest-stall [--selftest-out DIR] [--display WxH]
            steamac-vm --selftest-pill [--selftest-out DIR] [--display WxH]
            steamac-vm --selftest-settings [--selftest-out DIR]
@@ -197,7 +220,7 @@ struct Options {
 
     Without a flag, next-start values come from the Settings window (defaults domain io.github.ralsei-x64.Stella):
     vCPUs, RAM, SSH port, network, sound, virtual pad, refresh, window size, physical size (DPI),
-    fullscreen, perf stats, Steam client, Vulkan driver, Mac time zone and 12/24-hour format
+    fullscreen, perf stats, SteamOS cursor size, Steam client, Vulkan driver, Mac time zone and 12/24-hour format
     (Settings > General: adds steamac.tz= and steamac.clock24= unless --cmdline sets them).
     Inside Stella.app, --kernel/--initrd/--disk default to the bundled Image, initramfs and
     layer plus the disk image chosen in Settings > Advanced.
@@ -226,14 +249,15 @@ struct Options {
       --display WxH        initial window size in points (default 1280x800); the guest display follows
                            the window: content size in points = guest pixels, x the screen's backing
                            scale with Settings > Display > Retina resolution (even, min 800x500, max
-                           4094), applied when a resize / fullscreen switch ends
-      --refresh HZ         EDID refresh rate (default 60)
+                           8192), applied when a resize / fullscreen switch ends
+      --refresh HZ|match         EDID refresh rate, 24–360 Hz (default 60), or match the window’s display
       --dpi N              EDID pixel density instead of the default physical size (below)
       --display-mm WxH     EDID physical size in millimetres at the initial size (overrides --dpi)
                            Default: the window's real size on the host monitor (initial content size
                            in points x the screen's mm/point), so guest UIs come out at real-world size;
                            96 dpi-equivalent when headless or the monitor reports no size. Resizes keep
                            this DPI (physical size = new size x the same mm per pixel).
+      --psvr2, --no-psvr2  expose PS VR2 USB and display to SteamOS (optional Sense input in Settings > VR)
       --headless           no window and no input devices; SIGUSR1 dumps the latest frame
       --log FILE           also append the hvc0 console to FILE
       -AppleLanguages '(L)' UI language for this run: en, ru or zh-Hans (default: the macOS language)
@@ -289,6 +313,14 @@ struct Options {
                            winemetal calls run on this Mac's Metal by the executor library PATH
                            (default: Settings > Advanced "Allow DXMT", off unless changed)
       --no-wmtr            the guest gets no wmtr context type for this run
+      --gptk PATH          enable SteamMac D3DMetal for this boot using Apple's D3DMetal.framework at PATH
+                           (experimental, needs Rosetta and Proton 11 ARM64; default: Settings > Advanced, off)
+      --no-gptk            disable GPTK for this boot even if enabled in Settings
+      --no-free-page-replace  keep the RAM that SteamOS frees charged to this Mac (libkrun's default
+                           madvise()); by default it is replaced with fresh memory and given back
+      --no-memory-reclaim  SteamOS keeps its page cache; by default, while macOS is under memory pressure
+                           and no game runs (also 15 s after the last game quits), it drops it and
+                           compacts memory, so free page reporting gives that RAM back to the Mac
 
     Creating a SteamOS disk (no Docker; the same code as Settings > Advanced "Create New Disk…"):
       --create-disk PATH   download the signed SteamOS bundle of the branch (default: the saved setting,
@@ -307,6 +339,9 @@ struct Options {
                            SteamOS Disk window or an earlier --accept-eula), remembered afterwards
       --grow-disk PATH     grow an existing disk's home capacity to --home-gib N (grow only).
                            SteamOS must be stopped; partition and filesystem grow on its next boot.
+      --shrink-disk PATH   shrink home capacity to --home-gib N (VM stopped). Refuses when used
+                           data would not fit. Only rewrites GPT/truncates when ext4 is clean and
+                           fits; use Shrink Disk… in Settings for the one-shot e2fsck/resize boot.
 
     SSH: --ssh-password DISK prints user, generated password and state (pending / applied) of DISK
     (the password Settings > Advanced shows; it exists once SSH was enabled for that disk).
@@ -331,6 +366,8 @@ struct Options {
                            close the window (guest power key) 4 s later
       --selftest-overlay   drive the FX boot/shutdown overlay with synthetic console and fx.progress
                            input and write window captures at several progress points
+      --overlay-preview    play a scripted boot on the FX overlay in a window, without a VM, and
+                           replay it (⌘R); Preview menu switches the spark style (⌘1-⌘5)
       --selftest-stall     drive the GPU-idle indicator with synthetic GPU counters and heartbeats
                            and write window captures (indicator shown / hidden / not responding)
       --selftest-pill      check embedded boot progress, shutdown progress, sleep/wake and the
@@ -343,6 +380,7 @@ struct Options {
       --selftest-pointer   host pointer -> guest cursor mapping (Retina on/off, window vs scanout size,
                            full-screen letterbox, MetalFX, the guest's focused surface from focus lines)
       --selftest-game-layers verify game layer visibility and the Metal HUD's game/picture policy
+                           and DXMT frame reporting and log limits
       --resize-selftest S  S seconds after Steam is ready, resize the window 1600x1000 -> fullscreen ->
                            windowed -> 1280x800, wait for the guest's new scanout each time and dump
                            frames to <--frame-dump>-resize-N-*.png
@@ -406,7 +444,11 @@ struct Options {
                 let parts = v.lowercased().split(separator: "x").compactMap { Int($0) }
                 guard parts.count == 2, parts[0] > 0, parts[1] > 0 else { throw OptionError("--display: expected WxH, got \(v)") }
                 o.displayWidth = parts[0]; o.displayHeight = parts[1]
-            case "--refresh": o.refreshRate = try int(a)
+            case "--refresh":
+                let v = try value(a)
+                if v == "match" { o.refreshRate = DisplayRefresh.match }
+                else if let hz = Int(v), DisplayRefresh.range.contains(hz) { o.refreshRate = hz }
+                else { throw OptionError("--refresh must be 24..360 or match") }
             case "--dpi":
                 let d = try int(a)
                 guard (50...600).contains(d) else { throw OptionError("--dpi must be 50..600") }
@@ -418,6 +460,8 @@ struct Options {
                     throw OptionError("--display-mm: expected WxH in millimetres, got \(v)")
                 }
                 o.displayMM = (parts[0], parts[1])
+            case "--psvr2": o.psvr2 = true
+            case "--no-psvr2": o.psvr2 = false
             case "--headless": o.headless = true
             case "--log": o.logFile = try value(a)
             case "--no-net": o.network = false
@@ -440,6 +484,13 @@ struct Options {
                 o.vulkanDriver = d
             case "--wmtr-lib": o.wmtrLibrary = try value(a)
             case "--no-wmtr": o.wmtrLibrary = nil
+            case "--gptk":
+                let path = try value(a)
+                guard !path.isEmpty else { throw OptionError("--gptk needs a D3DMetal.framework path") }
+                o.gptk = GPTK(framework: URL(fileURLWithPath: path).path, overrides: ProcessInfo.processInfo.environment)
+            case "--no-gptk": o.gptk = nil
+            case "--no-free-page-replace": o.freePageReplace = false
+            case "--no-memory-reclaim": o.memoryReclaim = false
             case "--shm-mib": o.shmMiB = try int(a)
             case "--gpu-flags":
                 let v = try value(a)
@@ -477,6 +528,7 @@ struct Options {
             case "--selftest-display": o.selftestDisplay = true
             case "--selftest-out": o.selftestOut = try value(a)
             case "--selftest-overlay": o.selftestOverlay = true
+            case "--overlay-preview": o.overlayPreview = true
             case "--selftest-stall": o.selftestStall = true
             case "--selftest-pill": o.selftestPill = true
             case "--selftest-settings": o.selftestSettings = true
@@ -489,6 +541,7 @@ struct Options {
             case "--reference-disk": o.referenceDisk = try value(a)
             case "--create-disk": o.createDisk = try value(a)
             case "--grow-disk": o.growDisk = try value(a)
+            case "--shrink-disk": o.shrinkDisk = try value(a)
             case "--branch":
                 let v = try value(a)
                 guard DiskCreator.branches.contains(v) else { throw OptionError("--branch: stable or rc") }
@@ -526,9 +579,9 @@ struct Options {
     }
 
     var isSelftest: Bool {
-        selftestDisplay || selftestOverlay || selftestStall || selftestPill || selftestSettings || selftestProvision || selftestRemotePlay
+        selftestDisplay || selftestOverlay || overlayPreview || selftestStall || selftestPill || selftestSettings || selftestProvision || selftestRemotePlay
             || selftestMetalCache || selftestPointer || selftestGameLayers || selftestStream || createDisk != nil || growDisk != nil
-            || showSSHPassword != nil
+            || shrinkDisk != nil || showSSHPassword != nil
     }
 
     /// Command line + saved settings (+ app bundle resources): what this boot runs with, and which
@@ -548,23 +601,40 @@ struct Options {
             log("gpu: wmtr: \(reason); the guest gets no wmtr context type")
             o.wmtrLibrary = nil
         }
+        if !o.isSelftest, let reason = o.gptk?.unavailableReason {
+            guard !o.explicit.contains("--gptk") else { throw OptionError("--gptk: \(reason)") }
+            log("gpu: GPTK off: \(reason)")
+            o.gptk = nil
+        }
         if !o.isSelftest {
             AppBundle.fill(&o, settings: settings, overrides: &overrides)
-            Provision.attachPending(&o)
-            Provision.attachConfig(&o)
-            AdditionalDrive.attach(settings.additionalDrives, to: &o)
+            if Supervisor.isShrinkBoot {
+                try DiskShrinker.attachPending(&o)
+            } else {
+                Provision.attachPending(&o)
+                Provision.attachConfig(&o)
+                AdditionalDrive.attach(settings.additionalDrives, to: &o)
+            }
             let words = o.cmdline.split(separator: " ")
             func add(_ key: String, _ value: @autoclosure () -> String?) {
                 guard !words.contains(where: { $0.hasPrefix(key + "=") }), let v = value() else { return }
                 o.cmdline += " \(key)=\(v)"
             }
-            add("steamac.cursor_scale_height", String(settings.cursorSize.scaleHeight))
-            if let override = words.last(where: { $0.hasPrefix("steamac.cursor_scale_height=") }) {
-                overrides[.cursorSize] = "--cmdline " + override
-            }
+            add("stella.desktop", settings.bootToDesktop && !Supervisor.isShrinkBoot ? "1" : nil)
+            add("stella.psvr2", o.psvr2 ? "1" : nil)
+            // macOS owns interface 0. If usbhid probes its interrupt pipe,
+            // the failed clear-halt resets the whole device, detaching the
+            // pose and status interfaces from SteamVR. HID_QUIRK_IGNORE only
+            // applies to this USB product, not the Bluetooth Sense devices.
+            add("usbhid.quirks", o.psvr2 ? "0x054c:0x0cde:0x00000004" : nil)
             add("steamac.ssh", o.sshPort == 0 ? "0" : "1")
             add("steamac.steam_client", o.steamClient.rawValue)
             add("steamac.gfx", o.wmtrLibrary == nil ? "vulkan" : "dxmt")
+            // The diagnostic runner stages its own tools with steamac.gptk=0.
+            if words.contains("steamac.gptk=1"), o.gptk == nil {
+                throw OptionError("steamac.gptk=1 requires an available GPTK runtime; use --gptk PATH")
+            }
+            if o.gptk != nil { add("steamac.gptk", "1") }
             if let gpuFlag = words.last(where: { $0.hasPrefix("steamac.gpu_mib=") }) {
                 overrides[.advancedVRAMMiB] = "--cmdline " + gpuFlag
                 if o.explicit.contains("--mem") { overrides[.advancedMemory] = "--mem / --cmdline" }
@@ -621,6 +691,11 @@ struct Options {
             ov[.lanRemotePlay] = lanRemotePlay ? "--lan-remote-play" : "--no-lan-remote-play"
         } else { lanRemotePlay = s.lanRemotePlay }
         macTime = s.followMacTime
+        if let override = cursorScaleOverride {
+            ov[.cursorSize] = "--cmdline " + override
+        } else {
+            cmdline += " \(Self.cursorScalePrefix)\(s.cursorSize.rawValue)"
+        }
         if given("--steam-client") { ov[.steamClient] = "--steam-client \(steamClient.rawValue)" } else { steamClient = s.steamClient }
         if given("--vulkan-driver") { ov[.vulkanDriver] = "--vulkan-driver \(vulkanDriver.rawValue)" } else { vulkanDriver = s.vulkanDriver }
         if given("--wmtr-lib") || given("--no-wmtr") {
@@ -629,6 +704,13 @@ struct Options {
             ov[.wmtrLibrary] = flag
         } else {
             wmtrLibrary = s.wmtr ? LauncherSettings.Wmtr.path(for: s.wmtrLibrary) : nil
+        }
+        if given("--gptk") || given("--no-gptk") {
+            let flag = gptk == nil ? "--no-gptk" : "--gptk"
+            ov[.gptk] = flag
+            ov[.gptkFramework] = flag
+        } else if s.gptk {
+            gptk = GPTK(framework: s.gptkFramework)
         }
         if given("--no-sound") { ov[.soundEnabled] = "--no-sound" } else { sound = s.soundEnabled }
         if given("--share") || given("--no-share") {
@@ -655,9 +737,20 @@ struct Options {
         } else {
             shareLibrary = s.sharedLibrary
         }
+        if given("--psvr2") || given("--no-psvr2") {
+            ov[.psvr2] = psvr2 ? "--psvr2" : "--no-psvr2"
+        } else { psvr2 = s.psvr2 }
         if given("--no-gamepad") { ov[.virtualPad] = "--no-gamepad" }
         if let padType { ov[.padType] = "--pad \(padType.rawValue)" }
-        if given("--refresh") { ov[.refreshRate] = "--refresh \(refreshRate)" } else { refreshRate = min(240, max(24, s.refreshRate)) }
+        if given("--refresh") {
+            ov[.refreshRate] = refreshRate == DisplayRefresh.match ? "--refresh match" : "--refresh \(refreshRate)"
+        } else {
+            refreshRate = s.refreshRate
+        }
+        matchDisplay = refreshRate == DisplayRefresh.match
+        refreshRate = matchDisplay ? DisplayRefresh.rate(on: headless ? nil : WindowController.targetScreen())
+                                   : DisplayRefresh.bounded(refreshRate)
+        bluetoothMicrophone = s.bluetoothMicrophone
         if given("--display") {
             ov[.windowWidth] = "--display \(displayWidth)x\(displayHeight)"
             ov[.windowHeight] = ov[.windowWidth]

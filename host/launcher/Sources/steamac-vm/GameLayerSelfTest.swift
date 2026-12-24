@@ -4,6 +4,7 @@ import QuartzCore
 
 /// --selftest-game-layers: game layers cover the guest picture only while a game has focus.
 /// The picture and non-Metal sublayers are untouched; the HUD follows the game/picture policy.
+/// DXMT frame reporting and live log limits are checked without booting a guest.
 enum GameLayerSelfTest {
     static func run() -> Never {
         let parent = CAMetalLayer()
@@ -12,14 +13,17 @@ enum GameLayerSelfTest {
         game.drawableSize = CGSize(width: 2560, height: 1600)
         parent.addSublayer(game)
         parent.addSublayer(other)
+        let eye = PSVR2Display.Mirror(in: parent)
         var failures = 0
         func check(_ ok: Bool, _ what: String) {
             if !ok { failures += 1; log("selftest-game-layers: FAIL \(what)") }
         }
         for failure in MetalHUD.selfCheck() { check(false, failure) }
+        for failure in FrameMeter.selfCheck() { check(false, failure) }
         VMView.applyGameLayers(visible: false, in: parent)
         check(game.isHidden, "game layer visible while the guest shows Steam")
         check(!other.isHidden && !parent.isHidden, "non-game layers hidden")
+        check(!eye.container.isHidden && !eye.output.isHidden, "Steam focus hid the headset mirror")
         check(game.animationKeys()?.isEmpty ?? true, "visibility change animated")
         VMView.applyGameLayers(visible: true, in: parent)
         check(!game.isHidden, "game layer hidden while the game has focus")
@@ -51,13 +55,33 @@ enum GameLayerSelfTest {
               "HUD enabled after an off boot: configured layers without loading the library")
         // Bitmap size and hotspot follow gamescope before mapping into view points.
         func frame(window: CGSize, image: CGSize, hotspot: CGPoint = .zero,
-                   shown: CGRect, flipped: Bool = false) -> CGRect {
+                   shown: CGRect, flipped: Bool = false, cursorSize: LauncherSettings.CursorSize = .standard) -> CGRect {
             VMView.cursorFrame(position: CGPoint(x: window.width / 2, y: window.height / 2),
                                window: window, image: image, hotspot: hotspot, shown: shown,
-                               parent: CGRect(x: 0, y: 0, width: 1200, height: 900), flipped: flipped)
+                               parent: CGRect(x: 0, y: 0, width: 1200, height: 900), flipped: flipped, cursorSize: cursorSize)
         }
         let hd = CGSize(width: 1920, height: 1080)
         let letterbox = Renderer.fit(content: hd, in: CGRect(x: 0, y: 0, width: 1200, height: 900))
+        let key = "steamac.cursor_scale_height="
+        let presets: [(String, CGFloat, CGPoint, CGRect)] = [
+            ("0",   24, CGPoint(x: 4, y: 2), CGRect(x: 598, y: 449, width: 15, height: 15)),
+            ("30",  48, CGPoint(x: 8, y: 5), CGRect(x: 595, y: 447, width: 30, height: 30)),
+            ("720", 32, CGPoint(x: 5, y: 3), CGRect(x: 596, y: 448, width: 23, height: 23)),
+            ("360", 32, CGPoint(x: 5, y: 3), CGRect(x: 589, y: 444, width: 68, height: 68)),
+            ("240", 32, CGPoint(x: 5, y: 3), CGRect(x: 586, y: 442, width: 90, height: 90)),
+        ]
+        for (height, pixels, hotspot, expected) in presets {
+            var options = Options()
+            options.cmdline = "\(key)360\trootwait\n\(key)\(height)"
+            check(frame(window: hd, image: CGSize(width: pixels, height: pixels), hotspot: hotspot,
+                        shown: letterbox, flipped: true, cursorSize: options.cursorSize) == expected,
+                  "cursor preset \(height) bitmap and hotspot / letterbox")
+        }
+        for args in ["rootwait"] + ["", "030", "+30", "-0", "720px", "48"].map({ "\(key)360 \(key)\($0)" }) {
+            var options = Options()
+            options.cmdline = args
+            check(options.cursorSize == .standard, "missing or invalid cursor preset falls back to default: \(args)")
+        }
         check(frame(window: hd, image: CGSize(width: 256, height: 256), shown: letterbox)
                 == CGRect(x: 600, y: 428, width: 23, height: 23), "256px theme cursor / letterbox")
         check(frame(window: hd, image: CGSize(width: 32, height: 32), shown: letterbox)
@@ -68,20 +92,7 @@ enum GameLayerSelfTest {
                 == CGRect(x: 594, y: 439, width: 23, height: 23), "flipped Y / scaled hotspot")
         check(frame(window: CGSize(width: 2880, height: 1800), image: CGSize(width: 32, height: 32),
                     shown: CGRect(x: 0, y: 75, width: 1200, height: 750))
-                == CGRect(x: 600, y: 435, width: 15, height: 15), "Retina window/view scale")
-        for display in [CGSize(width: 3456, height: 2160), CGSize(width: 2560, height: 1440),
-                        CGSize(width: 1440, height: 2560)] {
-            let cursor = frame(window: display, image: CGSize(width: 64, height: 64),
-                               shown: CGRect(origin: .zero, size: display))
-            check(cursor.size == CGSize(width: 36, height: 36), "native display cursor at \(display)")
-        }
-        for (size, height) in [(LauncherSettings.CursorSize.medium, 108), (.large, 144)] {
-            let output = CGSize(width: 3456, height: 2160)
-            let cursor = VMView.cursorFrame(position: .zero, window: output, image: CGSize(width: 64, height: 64),
-                                            hotspot: .zero, shown: CGRect(origin: .zero, size: output),
-                                            parent: .zero, flipped: true, scaleHeight: size.scaleHeight)
-            check(cursor.height == CGFloat(height), "selected cursor size \(size)")
-        }
+                == CGRect(x: 600, y: 420, width: 30, height: 30), "Retina window/view scale")
         check(frame(window: CGSize(width: 640, height: 480), image: CGSize(width: 32, height: 32),
                     shown: CGRect(x: 200, y: 150, width: 800, height: 600))
                 == CGRect(x: 600, y: 405, width: 45, height: 45), "windowed / minimum cursor scale")

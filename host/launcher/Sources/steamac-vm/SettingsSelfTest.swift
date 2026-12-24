@@ -6,7 +6,7 @@ import Carbon.HIToolbox
 /// `--selftest-settings [--selftest-out DIR]`: open the Settings window without a VM, write
 /// DIR/settings-<tab>.png for every tab (command-line overrides of this run are shown as in a
 /// real run), then DIR/settings-create-disk.png of the "Create New Disk…" window,
-/// DIR/settings-first-run.png of the first-run alert, DIR/settings-what-is-sent.png (the crash
+/// DIR/settings-first-run*.png of the first-run setup assistant's steps, DIR/settings-what-is-sent.png (the crash
 /// reports popover), DIR/settings-display-presets.png (window size popup open; screen capture),
 /// DIR/settings-display-custom.png (Custom… fields) and DIR/settings-advanced-custom.png (custom VM
 /// size with its warnings), and check that each capture has content.
@@ -30,6 +30,18 @@ enum SettingsSelfTest {
         var failures: [String] = []
         func check(_ ok: Bool, _ name: String) {
             if !ok { failures.append("shared library: \(name)") }
+        }
+        settings.metalHUD = true
+        if MetalHUD.disableAfterCrash(frames: ["Metal MTLDispatchListApply + 52"], settings: settings)
+            || !LauncherSettings().metalHUD {
+            failures.append("HUD: unrelated Metal crash changed the next boot")
+        }
+        for frame in ["libMTLHud.dylib + 0x134", "libMTLHud.dylib __HUDUIDrawFrames_block_invoke_2 + 92"] {
+            settings.metalHUD = true
+            if !MetalHUD.disableAfterCrash(frames: ["libsystem_c.dylib abort + 148", frame], settings: settings)
+                || LauncherSettings().metalHUD {
+                failures.append("HUD: crashing completion handler would be reinstalled")
+            }
         }
         check(settings.sharedLibrary && Options().shareLibrary, "default is on")
         check(LauncherSettings.Key.sharedLibrary.nextStart, "key applies on next start")
@@ -59,6 +71,87 @@ enum SettingsSelfTest {
             try Data().write(to: URL(fileURLWithPath: boot))
             let base = ["steamac-vm", "--kernel", boot, "--disk", boot, "--no-ssh",
                         "--headless", "--frame-dump", "/dev/null", "--vulkan-driver", "moltenvk"]
+            check(!settings.bootToDesktop && !settings.bluetoothMicrophone, "gaming boot and Bluetooth mic defaults")
+            settings.noteBoot(overrides: [:], autoCapture: nil)
+            settings.bootToDesktop = true
+            settings.bluetoothMicrophone = true
+            settings.refreshRate = DisplayRefresh.match
+            check(settings.restartPending, "boot changes require a restart")
+            let (desktop, _) = try Options.resolve(base, settings: LauncherSettings())
+            check(desktop.cmdline.contains("stella.desktop=1") && desktop.bluetoothMicrophone,
+                  "saved desktop and Bluetooth input preferences reach the VM")
+            check(desktop.matchDisplay && desktop.refreshRate == 60, "headless refresh fallback")
+            let (windowed, _) = try Options.resolve(base.filter { $0 != "--headless" }, settings: settings)
+            check(windowed.matchDisplay && windowed.refreshRate == DisplayRefresh.rate(on: WindowController.targetScreen()),
+                  "windowed launch resolves Match Display on the target screen")
+            log("selftest-settings: Match Display resolved to \(windowed.refreshRate) Hz")
+            let (fixed, _) = try Options.resolve(base + ["--refresh", "360"], settings: settings)
+            check(fixed.refreshRate == 360 && !fixed.matchDisplay, "fixed override of Match Display")
+            for value in ["0", "23", "361"] {
+                do {
+                    _ = try Options.resolve(base + ["--refresh", value], settings: settings)
+                    failures.append("accepted invalid refresh " + value)
+                } catch is OptionError {}
+            }
+            check(DisplayRefresh.resolve(mode: 59.94, minimumInterval: 0, maximumFPS: 120) == 60,
+                  "active fixed rate wins over panel maximum")
+            check(DisplayRefresh.resolve(mode: 0, minimumInterval: 1.0 / 120, maximumFPS: 60) == 120,
+                  "adaptive refresh uses minimum interval")
+            check(DisplayRefresh.resolve(mode: .nan, minimumInterval: 0, maximumFPS: 480) == 360,
+                  "match display cap")
+            settings.resetAll()
+            let (gaming, _) = try Options.resolve(base + ["--refresh", "match"], settings: settings)
+            check(!gaming.cmdline.contains("stella.desktop") && !gaming.bluetoothMicrophone && gaming.matchDisplay,
+                  "reset and command line Match Display")
+            for size in LauncherSettings.CursorSize.allCases {
+                settings.cursorSize = size
+                let (cursor, _) = try Options.resolve(base, settings: LauncherSettings())
+                check(cursor.cursorSize == size, "cursor size persistence")
+            }
+            settings.resetAll()
+            check(!settings.psvr2 && !settings.psvr2Sense && !Options().psvr2, "VR sharing defaults off")
+            settings.noteBoot(overrides: [:], autoCapture: nil)
+            settings.psvr2 = true
+            check(settings.restartPending && LauncherSettings().psvr2, "VR sharing is saved and requires restart")
+            check(!LauncherSettings().psvr2Sense, "headset sharing alone leaves Sense controllers on the Mac")
+            settings.psvr2Sense = true
+            check(LauncherSettings().psvr2Sense, "Sense sharing can be enabled separately")
+            settings.psvr2Sense = false
+            let (off, offKeys) = try Options.resolve(base + ["--no-psvr2"], settings: settings)
+            check(!off.psvr2 && offKeys[.psvr2] != nil && !off.cmdline.contains("stella.psvr2"), "VR disabled for one boot")
+            check(!off.cmdline.contains("usbhid.quirks="), "ordinary boots leave USB HID unchanged")
+            settings.psvr2 = false
+            let (vr, _) = try Options.resolve(base + ["--psvr2", "--steam-client", "frame"], settings: settings)
+            check(vr.psvr2 && vr.cmdline.contains("stella.psvr2=1") && vr.cmdline.contains("steamac.steam_client=frame")
+                && !settings.psvr2, "PS VR2 and Steam Frame one-boot options")
+            check(vr.cmdline.split(separator: " ").contains("usbhid.quirks=0x054c:0x0cde:0x00000004"),
+                  "leave only the headset USB HID interface with macOS")
+            var immersive = vr
+            immersive.cmdline += " stella.frame_vr=1"
+            check(!vr.frameVRBoot && immersive.frameVRBoot, "only immersive boots pin the guest display")
+            immersive.psvr2 = false
+            check(!immersive.frameVRBoot, "a kernel flag alone cannot enable the immersive display")
+            let defaultFrameLaunch = settings.startFrameVR
+            settings.startFrameVR = !defaultFrameLaunch
+            check(LauncherSettings().startFrameVR != defaultFrameLaunch, "Frame launch choice is saved")
+            settings.startFrameVR = defaultFrameLaunch
+            var launch = vr
+            launch.headless = false
+            func frameBoot(_ boot: Int, request: Bool = false, connected: Bool = true, auto: Bool = true) -> Bool {
+                PSVR2Status.frameCommandLine(launch, boot: boot, requested: request, autoStart: auto,
+                                             available: connected).split(separator: " ").contains("stella.frame_vr=1")
+            }
+            check(frameBoot(1) && !frameBoot(2) && frameBoot(2, request: true), "one headset boot per launch or request")
+            check(!frameBoot(1, connected: false) && !frameBoot(1, auto: false), "regular window without headset or opt-in")
+            launch.steamClient = .deck
+            check(!frameBoot(1), "Frame launch requires the Frame client")
+            launch = vr
+            check(!frameBoot(1), "no automatic Frame boot in headless mode")
+            launch.cmdline += " stella.frame_vr=1"
+            check(frameBoot(1, auto: false) && !frameBoot(2), "manual Frame boot clears on restart")
+            let edid = PSVR2Panel.edid
+            check(edid.count == 256 && edid[..<128].reduce(0, &+) == 0 && edid[128...].reduce(0, &+) == 0
+                && edid[129...176].reduce(0, &+) == 0, "PS VR2 EDID checksums")
             failures += try resourceSettingsSelfCheck(settings, arguments: base)
             let cases: [(String, String, Bool, [String], [String], String?)] = [
                 ("no folder", "", true, [], [], nil),
@@ -199,8 +292,9 @@ enum SettingsSelfTest {
         return failures
     }
 
-    private static func cursorSizeSelfCheck() -> [String] {
-        let domain = "io.github.ralsei-x64.Stella.cursor-test-" + UUID().uuidString
+    /// Full screen behind the camera housing: the frame rule (VMWindow) and the preference.
+    private static func notchSelfCheck() -> [String] {
+        let domain = "es.fxgam.steamac.selftest-notch-\(UUID().uuidString)"
         let previous = getenv("STEAMAC_DEFAULTS_DOMAIN").map { String(cString: $0) }
         setenv("STEAMAC_DEFAULTS_DOMAIN", domain, 1)
         let settings = LauncherSettings()
@@ -210,25 +304,113 @@ enum SettingsSelfTest {
             else { unsetenv("STEAMAC_DEFAULTS_DOMAIN") }
         }
         var failures: [String] = []
-        if settings.cursorSize != .small { failures.append("cursor size: default") }
-        settings.noteBoot(overrides: [:], autoCapture: nil)
-        do {
-            let args = ["steamac-vm", "--kernel", "/dev/null", "--disk", "/dev/null:ro", "--no-net", "--headless"]
-            for size in LauncherSettings.CursorSize.allCases {
-                settings.cursorSize = size
-                let (options, _) = try Options.resolve(args, settings: settings)
-                if LauncherSettings().cursorSize != size || options.cursorScaleHeight != size.scaleHeight
-                    || settings.restartPending != (size != .small) {
-                    failures.append("cursor size: persistence or next-start value for \(size)")
-                }
-            }
-            let (overridden, _) = try Options.resolve(args + ["--cmdline", "steamac.cursor_scale_height=720"],
-                                                      settings: settings)
-            if overridden.cursorScaleHeight != 720 || settings.cursorSize != .large {
-                failures.append("cursor size: one-boot override")
-            }
-        } catch { failures.append("cursor size: \(error)") }
+        func check(_ ok: Bool, _ name: String) { if !ok { failures.append("notch: \(name)") } }
+        let builtin = NSRect(x: -1736, y: -200, width: 1736, height: 1133)
+        func frame(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat, inset: CGFloat = 40) -> NSRect? {
+            let proposed = NSRect(x: builtin.minX + x, y: builtin.minY + y, width: w, height: h)
+            return VMWindow.frameCoveringNotch(proposed, on: builtin, topInset: inset)
+        }
+        check(frame(0, 0, 1736, 1133) == builtin, "an already expanded frame is recognized")
+        check(frame(0, 0, 1736, 1093) == builtin, "full screen excluding only the safe area expands")
+        check(frame(0, 0, 1736, 1088) == builtin, "AppKit can exclude more than the safe area")
+        check(frame(0, 0, 1736, 1084) == nil, "extra allowance is bounded")
+        check(frame(0, 0, 1736, 950) == nil, "full-width partial-height windows do not expand")
+        check(frame(0, 0, 868, 1088) == nil && frame(868, 0, 868, 1088) == nil, "neither Split View tile expands")
+        check(frame(0, 1, 1736, 1088) == nil, "a frame shifted off the bottom edge does not expand")
+        check(frame(0, 0, 1736, 1134) == nil, "a frame extending past the display does not expand")
+        check(frame(0, 0, 1736, 1128, inset: 0) == nil, "even a nearly full frame on a display without a notch is untouched")
+        let rect = NSRect(x: 0, y: 0, width: 100, height: 100)
+        let vm = VMWindow(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: false)
+        let update = VMCompanionPanel(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: false)
+        let stats = VMCompanionPanel(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: false)
+        let unrelated = NSPanel(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: false)
+        vm.level = .floating
+        unrelated.level = .floating
+        unrelated.becomesKeyOnlyIfNeeded = true
+        update.followNotchLevel(of: vm)
+        vm.setNotchLevel(raised: false)
+        check(vm.level == .floating && update.level == .normal, "the native VM and panel keep their own levels")
+        vm.setNotchLevel(raised: true)
+        stats.followNotchLevel(of: vm)
+        check(vm.level == VMWindow.aboveMenuBar && update.level == vm.level && stats.level == vm.level,
+              "only the VM and its attached panels rise, including panels opened while raised")
+        check(unrelated.level == .floating, "an unrelated non-key panel is not raised")
+        stats.followNotchLevel(of: nil)
+        check(stats.level == .normal, "a panel shown without the VM returns to its own level")
+        vm.setNotchLevel(raised: false)
+        check(vm.level == .floating && update.level == .normal && unrelated.level == .floating,
+              "lowering restores the native levels rather than assuming normal")
+        check(!settings.fullscreenBehindNotch, "default is off")
+        check(settings.set("fullscreenBehindNotch", "on") && LauncherSettings().fullscreenBehindNotch, "on is saved and loaded")
+        settings.resetAll()
+        check(!settings.fullscreenBehindNotch, "reset restores default")
+        log("selftest-settings: notch: \(failures.isEmpty ? "ok" : "FAIL: \(failures.joined(separator: "; "))")")
         return failures
+    }
+
+    private static func gptkSelfCheck() -> [String] {
+        let domain = "es.fxgam.steamac.selftest-gptk-\(UUID().uuidString)"
+        let previous = getenv("STEAMAC_DEFAULTS_DOMAIN").map { String(cString: $0) }
+        setenv("STEAMAC_DEFAULTS_DOMAIN", domain, 1)
+        let settings = LauncherSettings()
+        defer {
+            settings.defaults.removePersistentDomain(forName: domain)
+            if let previous { setenv("STEAMAC_DEFAULTS_DOMAIN", previous, 1) }
+            else { unsetenv("STEAMAC_DEFAULTS_DOMAIN") }
+        }
+        let missing = NSTemporaryDirectory() + "Missing GPTK \(UUID().uuidString)/D3DMetal.framework"
+        let base = ["steamac-vm", "--kernel", "/dev/null", "--disk", "/dev/null", "--no-ssh",
+                    "--headless", "--frame-dump", "/dev/null", "--vulkan-driver", "moltenvk"]
+        var failures: [String] = []
+        func check(_ ok: Bool, _ name: String) {
+            if !ok { failures.append("GPTK: \(name)") }
+        }
+        do {
+            settings.noteBoot(overrides: [:], autoCapture: nil)
+            settings.gptkFramework = missing
+            check(!settings.restartPending, "choosing a path while disabled should not require a reboot")
+            settings.gptk = true
+            let saved = LauncherSettings()
+            check(settings.restartPending && saved.gptk && saved.gptkFramework == missing, "opt-in survives restart")
+            let (fallback, _) = try Options.resolve(base, settings: saved)
+            check(fallback.gptk == nil && !fallback.cmdline.contains("steamac.gptk="), "missing framework activated guest")
+            let (off, overrides) = try Options.resolve(base + ["--no-gptk"], settings: saved)
+            check(off.gptk == nil && overrides[.gptk] == "--no-gptk" && saved.gptk, "temporary opt-out")
+            do {
+                _ = try Options.resolve(base + ["--gptk", missing], settings: saved)
+                failures.append("GPTK: accepted an invalid explicit framework")
+            } catch let error as OptionError {
+                check(error.localizedDescription.contains("--gptk"), "wrong framework error")
+            }
+            settings.resetAll()
+            let reset = LauncherSettings()
+            check(!reset.gptk && reset.gptkFramework.isEmpty, "reset retained GPTK")
+        } catch { failures.append("GPTK: \(error)") }
+        return failures
+    }
+
+    private static func ratingSelfCheck() -> [String] {
+        let install = UUID().uuidString
+        var game = GameStatsStore.Game(appid: 42, name: String(repeating: "x", count: 129), sharing: false,
+                                       rating: .well, sentRating: .well)
+        let session = GameSessionReport(sid: UUID().uuidString, install: install, launcher: "1", appid: 42, mac: .current,
+                                        vm: GameStatsVM(driver: "moltenvk", wmtr: false), gfx: "vulkan", env: "DXVK_HUD=1",
+                                        launched: true, end: .exit, runS: 60, playS: 60)
+        game.sessions = [.init(report: session, ended: Date(), state: .sent)]
+        guard let removal = game.ratingReport(install: install), removal.rating == "none", removal.game == nil,
+              removal.gfx == nil, removal.env == nil else { return ["rating: withdrawal includes game metadata"] }
+        game.finishRating(nil, accepted: false)
+        guard game.sentRating == .well, game.ratingRejected == true, game.ratingReport(install: install) == nil
+        else { return ["rating: refused withdrawal forgotten or retried immediately"] }
+        game.ratingRejected = nil
+        guard game.ratingReport(install: install)?.rating == "none" else { return ["rating: cannot retry withdrawal"] }
+        game.finishRating(nil, accepted: true)
+        guard game.sentRating == nil, game.ratingReport(install: install) == nil else { return ["rating: withdrawal pending"] }
+        game.sharing = true
+        game.finishRating(.issues, accepted: false)
+        guard let next = game.ratingReport(install: install), next.rating == "well", next.gfx == session.gfx,
+              next.env == session.env else { return ["rating: stale refusal blocked or changed a new rating"] }
+        return []
     }
 
     static func run(_ o: Options, overrides: [LauncherSettings.Key: String]) -> Never {
@@ -257,7 +439,21 @@ enum SettingsSelfTest {
             + VMSizing.selfCheck()
             + UpdateChecker.selfCheck() + MacTime.selfCheck() + MacBattery.selfCheck() + Options.shareMountSelfCheck() + KeyboardLayoutSync.selfCheck() + ClipboardSync.selfCheck() + GameProfile.selfCheck()
             + SteamControllerRouting.selfCheck() + GenericHIDRouting.selfCheck() + PadPort.coalesceSelfCheck()
-            + sharedLibrarySelfCheck() + additionalDriveSelfCheck() + cursorSizeSelfCheck()
+            + additionalDriveSelfCheck()
+            + Ext4Probe.selfCheck() + DiskShrinker.selfCheck() + CreateDiskWindowController.firstRunSelfCheck() + CreateDiskModel.phaseSelfCheck()
+            + sharedLibrarySelfCheck() + notchSelfCheck() + gptkSelfCheck()
+            + GameSessionTracker.selfCheck() + ratingSelfCheck()
+            + MemoryReclaim.selfCheck()
+        failures += CrashReporting.graphicsSelfCheck()
+        var lowDPI = Options()
+        lowDPI.dpi = 50
+        lowDPI.displayWidth = 8192
+        lowDPI.displayHeight = 1600
+        let edid = EdidSize.resolve(lowDPI)
+        if (edid.widthMM, edid.heightMM) != (4095, 813)
+            || edid.millimetres(8000, 8192) != (4064, 4095) {
+            failures.append("50 DPI: EDID must clamp each side to 4095 mm at boot and on resize")
+        }
         let savedVirtualPad = settings.virtualPad
         let savedPadType = settings.padType
         context.needsInputMonitoring = true
@@ -313,10 +509,12 @@ enum SettingsSelfTest {
         // SwiftUI can draw these buttons without NSButton subviews. Hit the rendered label
         // in our own window so this self-test also runs without macOS Accessibility access.
         func click(_ title: String, in window: NSWindow) -> Bool {
-            guard let image = SettingsWindowController.snapshot(window)?.cgImage,
+            // At 1x Vision can merge a picker's text with its chevrons.
+            guard let image = SettingsWindowController.snapshot(window, minimumScale: 2)?.cgImage,
                   let frame = window.contentView?.superview else { return false }
             let text = VNRecognizeTextRequest()
             text.automaticallyDetectsLanguage = true
+            text.customWords = [title]
             do { try VNImageRequestHandler(cgImage: image).perform([text]) } catch { return false }
             func canonical(_ label: String) -> String {
                 label.replacingOccurrences(of: "…", with: "...").replacingOccurrences(of: "×", with: "x")
@@ -414,14 +612,14 @@ enum SettingsSelfTest {
             return rep
         }
 
-        /// Background mute: a SoundControl with a recording krun_snd_set_volume shim, driven by
+        /// Background mute: a SoundControl with a recording krun_snd_control_set_volume shim, driven by
         /// simulated NSApplication resign/become-active notifications and user mute changes.
         func backgroundMute(then done: @escaping () -> Void) {
             var calls: [(Float, Bool)] = []
             let sound = SoundControl(volumeShim: { _, g, m in calls.append((g, m)); return 0 })
             let nc = NotificationCenter.default
             var steps: [(String, () -> Void, ([(Float, Bool)]) -> Bool)] = [
-                ("attach", { sound.attach(ctx: 7, volume: 0.8, mute: false, muteInBackground: true) },
+                ("attach", { sound.attach(control: UnsafeMutableRawPointer(bitPattern: 7)!, volume: 0.8, mute: false, muteInBackground: true) },
                  { $0.count == 1 && $0[0] == (0.8, false) }),
                 ("resign active: fade out + mute", { nc.post(name: NSApplication.didResignActiveNotification, object: nil) },
                  { c in c.last! == (0.8, true) && c.count >= 3 && c.dropLast().allSatisfy { !$0.1 }
@@ -564,6 +762,18 @@ enum SettingsSelfTest {
             sw.show(tab: .advanced)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                 capture("advanced-custom", sw.snapshot())
+                // The framework picker and status are at the bottom of the scrollable form.
+                func scroll(_ view: NSView) {
+                    if let scroll = view as? NSScrollView, let document = scroll.documentView {
+                        let clip = scroll.contentView
+                        let bottom = document.isFlipped ? max(0, document.bounds.height - clip.bounds.height) : 0
+                        clip.scroll(to: NSPoint(x: 0, y: bottom))
+                        scroll.reflectScrolledClipView(clip)
+                    } else {
+                        view.subviews.forEach(scroll)
+                    }
+                }
+                if let content = sw.window.contentView { scroll(content) }
                 let savedAdvanced = (settings.advancedMemory, settings.advancedRAMMiB, settings.advancedVRAMMiB)
                 settings.memoryMode = .advanced
                 settings.advancedRAMMiB = 3584
@@ -690,19 +900,46 @@ enum SettingsSelfTest {
             }
         }
 
+        /// The first-run assistant: DIR/settings-first-run.png (Welcome) and one PNG per later step,
+        /// Install with a made-up download status.
+        func assistantSteps(then: @escaping () -> Void) {
+            CreateDiskWindowController.show(settings: settings, firstRun: true)
+            guard let model = CreateDiskWindowController.visibleModel else {
+                failures.append("first-run: assistant did not open")
+                return then()
+            }
+            let download = DiskCreator.Status(title: "Downloading SteamOS…", detail: "",
+                                              localizedTitle: String(localized: "Downloading SteamOS…"),
+                                              localizedDetail: String(localized: "\("42")% · \("1.9") of \("4.5") GB · \("38") MB/s"),
+                                              fraction: 0.33, stage: "reconstruct", stageFraction: 0.42)
+            var shots: ArraySlice<(String, () -> Void)> = [
+                ("first-run", { model.preview(step: .welcome) }),
+                ("first-run-setup", { model.preview(step: .setup) }),
+                ("first-run-license", { model.preview(step: .license) }),
+                ("first-run-install", { model.preview(step: .install, status: download, remaining: 7 * 60, running: true) }),
+                ("first-run-ready", { model.preview(step: .install, done: true) }),
+            ]
+            func shot() {
+                guard let (name, show) = shots.popFirst() else {
+                    CreateDiskWindowController.visibleWindow?.close()
+                    return then()
+                }
+                show()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                    capture(name, CreateDiskWindowController.visibleWindow.flatMap(SettingsWindowController.snapshot))
+                    shot()
+                }
+            }
+            shot()
+        }
+
         func next() {
             guard let tab = tabs.popFirst() else {
                 CreateDiskWindowController.show(settings: settings)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                     capture("create-disk", CreateDiskWindowController.visibleWindow.flatMap(SettingsWindowController.snapshot))
                     CreateDiskWindowController.visibleWindow?.close()
-                    let alert = FirstRun.makeAlert(settings: settings)
-                    alert.layout()
-                    alert.window.center()
-                    alert.window.makeKeyAndOrderFront(nil)
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                        capture("first-run", SettingsWindowController.snapshot(alert.window))
-                        alert.window.orderOut(nil)
+                    assistantSteps {
                         // The "What is sent" popover content, in a plain window.
                         let host = NSHostingView(rootView: WhatIsSentView())
                         let w = NSWindow(contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: [.titled],

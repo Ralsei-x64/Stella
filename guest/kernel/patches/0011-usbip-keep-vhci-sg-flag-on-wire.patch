@@ -1,0 +1,39 @@
+From: Stella <stella@localhost>
+Subject: [PATCH] usbip: vhci: mark scatterlists in the submit header only
+
+VHCI uses the CPU to copy the transfer buffer. Its scatterlist flag is
+a hint to the remote server, not evidence of a local DMA mapping. Setting
+URB_DMA_MAP_SG on the local URB and clearing it on RET_SUBMIT leaves the
+flag set on cancellation or disconnect. Giving that URB back can fault in
+dma_direct_unmap_sg on arm64 when SteamVR cancels outstanding bulk reads.
+
+Keep the wire protocol unchanged without altering the local DMA state.
+---
+--- a/drivers/usb/usbip/vhci_tx.c
++++ b/drivers/usb/usbip/vhci_tx.c
+@@ -88,11 +88,10 @@
+ 			return -ENOMEM;
+ 		}
+ 
+-		if (urb->num_sgs)
+-			urb->transfer_flags |= URB_DMA_MAP_SG;
+-
+ 		/* 1. setup usbip_header */
+ 		setup_cmd_submit_pdu(&pdu_header, urb);
++		if (urb->num_sgs)
++			pdu_header.u.cmd_submit.transfer_flags |= USBIP_URB_DMA_MAP_SG;
+ 		usbip_header_correct_endian(&pdu_header, 1);
+ 		iovnum = 0;
+ 
+--- a/drivers/usb/usbip/vhci_rx.c
++++ b/drivers/usb/usbip/vhci_rx.c
+@@ -95,9 +95,6 @@
+ 	if (usbip_dbg_flag_vhci_rx)
+ 		usbip_dump_urb(urb);
+ 
+-	if (urb->num_sgs)
+-		urb->transfer_flags &= ~URB_DMA_MAP_SG;
+-
+ 	usbip_dbg_vhci_rx("now giveback urb %u\n", pdu->base.seqnum);
+ 
+ 	spin_lock_irqsave(&vhci->lock, flags);

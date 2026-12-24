@@ -2,7 +2,8 @@
 """Exercise production HID routing/GET_REPORT against an isolated IOKit boundary.
 
 No VM, controller, Input Monitoring grant, or launcher build is needed. The fixture
-models manager-owned and independently opened devices, denied opens and removal.
+models manager-owned and independently opened devices, denied opens, removal,
+and callback delivery while a retired device's dispatch source drains.
 The original 24 regressions also run on historical sources; newer lifecycle and
 generic HID checks run only when those production capabilities are present.
 To test a historical revision, supply --source /path/to/HIDPassthrough.swift.
@@ -44,6 +45,8 @@ transport = [
     declaration((root / "host/launcher/Sources/steamac-vm/Options.swift").read_text(), "struct", "OptionError"),
 ]
 flags = []
+if "static let senses:" in production:
+    flags += ["-D", "HAS_SENSE"]
 if "IOHIDManagerOptions.independentDevices" in production:
     flags += ["-D", "HAS_INDEPENDENT_DEVICES"]
 if "GenericHIDRouting" in production:
@@ -60,6 +63,15 @@ if "private var reader: DispatchSourceRead?" in transport[0]:
     flags += ["-D", "HAS_PADPORT_CANCELLATION"]
 if "static func usbStandIn(" in gamepad:
     flags += ["-D", "HAS_USB_STANDIN"]
+if "func updateSeize(" in production:
+    flags += ["-D", "HAS_SEIZE"]
+if "enum StandInWake" in gamepad:
+    routing.append(declaration(gamepad, "enum", "StandInWake"))
+    flags += ["-D", "HAS_STANDIN_WAKE"]
+if "func stopGuest()" in production:
+    flags += ["-D", "HAS_SEIZE_REVIEW"]
+if "IOHIDDeviceSetCancelHandler" in production:
+    flags += ["-D", "HAS_HID_CANCEL_DRAIN"]
 with tempfile.TemporaryDirectory(prefix="steamac-hid-test-") as temporary:
     directory = Path(temporary)
     source = directory / "main.swift"

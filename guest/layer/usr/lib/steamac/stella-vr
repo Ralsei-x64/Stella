@@ -1,0 +1,257 @@
+#!/usr/bin/python3
+"""Stella VR setup runs as the SteamOS user. Only fixed actions cross the port."""
+import json
+import os
+from pathlib import Path
+import re
+import select
+import subprocess
+import sys
+import tempfile
+import time
+
+PORT = "/dev/virtio-ports/stella.vr"
+DECKARD = Path("/usr/share/deckard")
+BUNDLED = Path("/opt/steamvr")
+PLUGIN = Path("/usr/lib/steamac/psvr2")
+BIN = Path("bin/linuxarm64")
+ACTIONS = {"install": "steam://install/250820", "launch": "steam://run/250820"}
+
+
+def read(path):
+    try:
+        return path.read_text().strip()
+    except (OSError, UnicodeError):
+        return ""
+
+
+def document(path):
+    try:
+        value = json.loads(read(path))
+        return value if isinstance(value, dict) else {}
+    except ValueError:
+        return {}
+
+
+def devices(sysfs=Path("/sys")):
+    for node in (sysfs / "bus/usb/devices").glob("*"):
+        if read(node / "idVendor") == "054c" and read(node / "idProduct") == "0cde":
+            yield "usb"
+            break
+    for pid, hand in (("0E45", "left"), ("0E46", "right")):
+        if any((sysfs / "bus/hid/devices").glob(f"0005:054C:{pid}.*")):
+            yield hand
+    for modes in (sysfs / "class/drm").glob("card*-*/modes"):
+        if "4000x2040" in read(modes).splitlines():
+            yield "panel"
+            break
+
+
+def session(proc=Path("/proc")):
+    found = set()
+    for path in proc.glob("[0-9]*/comm"):
+        name = read(path)
+        if name == "steam":
+            found.add("steam")
+            args = read(path.with_name("cmdline")).split("\0")
+            if "-deckard" in args and "-vrgamepadui" in args:
+                found.add("frame")
+        elif name in ("vrserver", "vrcompositor", "vrdashboard"):
+            found.add(name)
+            if name == "vrserver":
+                # Only the active OpenVR driver has these pose threads.
+                # The virtual HID can exist before SteamVR accepts the hand.
+                hands = {"stella-sense-l": "left-active", "stella-sense-r": "right-active",
+                         "sense-wait-l": "left-search", "sense-wait-r": "right-search"}
+                for thread in path.parent.glob("task/[0-9]*/comm"):
+                    hand = hands.get(read(thread))
+                    if hand:
+                        found.add(hand)
+    return sorted(found)
+
+
+def arm_driver(folder):
+    """Check the loadable architecture, not just the name of a PC driver folder."""
+    name = document(folder / "driver.vrdrivermanifest").get("name")
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+        return False
+    try:
+        with (folder / BIN / f"driver_{name}.so").open("rb") as f:
+            elf = f.read(20)
+        return elf[:6] == b"\x7fELF\x02\x01" and elf[16:20] == b"\x03\0\xb7\0"
+    except OSError:
+        return False
+
+
+def setup(home, bundled=BUNDLED, deckard=DECKARD, plugin=PLUGIN):
+    steam = home / ".local/share/Steam"
+    if re.search(r'"(?:Allow)?AutoLogin"\s+"1"', read(steam / "config/loginusers.vdf")):
+        yield "remembered"
+    if not all(p.is_file() for p in (deckard / "steamvr_first_init.sh",
+                                      bundled / BIN / "vrstartup", bundled / BIN / "vrcmd")):
+        return
+    yield "native"
+    paths = document(home / ".config/openvr/openvrpaths.vrpath")
+    candidates = []
+    external = paths.get("external_drivers")
+    if isinstance(external, list):
+        candidates.extend(Path(p) for p in external if isinstance(p, str) and p.startswith("/"))
+    candidates.extend((bundled / "drivers").glob("*"))
+    if plugin in candidates:
+        yield "registered"
+    for candidate in candidates:
+        manifest = document(candidate / "driver.vrdrivermanifest")
+        name = str(manifest.get("name", "")).lower()
+        if (candidate == plugin or "psvr" in name or name == "monado") and arm_driver(candidate):
+            yield "driver"
+            break
+    else:
+        if arm_driver(plugin) and (bundled / BIN / "vrpathreg").is_file():
+            yield "register"
+
+
+def direct_display(timeout=15):
+    # Loader extensions alone are insufficient. Ask the active Vulkan driver
+    # whether it can actually enumerate a PS VR2 display mode. The first
+    # Venus context on a cold boot can take longer than five seconds.
+    try:
+        return subprocess.run([PLUGIN / "direct-display"], timeout=timeout,
+                              env=dict(os.environ, STELLA_PSVR2_DIRECT="1")).returncode == 0
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"VR display probe failed: {error}", file=sys.stderr)
+        return False
+
+
+def save_profile(path, values):
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as tmp:
+        json.dump(values, tmp, indent=2)
+    Path(tmp.name).replace(path)
+
+
+def configure_frame(home):
+    # The Frame compositor requires async rendering to allocate a compute
+    # queue. Keep the PS VR2 profile separate from Steam's ordinary settings.
+    folder = home / ".config/stella/psvr2"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = folder / "steamvr.vrsettings"
+    values = json.loads(path.read_text()) if path.exists() else {}
+    if not isinstance(values, dict):
+        raise ValueError("Invalid PS VR2 settings")
+    for section, key, value in (("steamvr", "enableLinuxVulkanAsync", True), ("driver_cv", "enable", False)):
+        if not isinstance(values.setdefault(section, {}), dict):
+            raise ValueError(f"Invalid {section} settings")
+        values[section][key] = value
+    save_profile(path, values)
+    # Steam's library installation can select an x86-only runtime. Give all
+    # native clients a single ARM64 runtime before gamescope calls VR_Init.
+    # Retain the registered drivers without editing the user's path history.
+    registry = document(home / ".config/openvr/openvrpaths.vrpath")
+    registry.update(jsonid="vrpathreg", version=1, runtime=[str(BUNDLED)], config=[str(folder)])
+    save_profile(folder / "openvrpaths.vrpath", registry)
+
+
+def prepare(home, runtime):
+    # Fail back to the regular desktop before switching graphics backends.
+    if not {"native", "driver", "remembered"}.issubset(setup(home)):
+        return False
+    # Reuse the probe from this gamescope session. Retry if the DRM device
+    # was still starting up. Never switch to OpenVR on a failed probe.
+    direct = runtime / "stella-vr-direct"
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        if {"usb", "panel"}.issubset(devices()):
+            if not direct.exists():
+                if not direct_display(timeout=max(0.1, deadline - time.monotonic())):
+                    time.sleep(0.5)
+                    continue
+                direct.touch()
+            try:
+                configure_frame(home)
+            except (ValueError, OSError) as error:
+                print(f"VR profile setup failed: {error}", file=sys.stderr)
+                return False
+            (runtime / "stella-frame-active").touch()
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def request(action, state):
+    if action in ("dashboard", "recenter"):
+        if not {"frame", "overlay", "vrserver", "vrcompositor", "vrdashboard"}.issubset(state):
+            raise ValueError("The headset dashboard is unavailable")
+        profile = Path.home() / ".config/stella/psvr2"
+        env = dict(os.environ, VR_OVERRIDE=str(BUNDLED), VR_CONFIG_PATH=str(profile),
+                   VR_PATHREG_OVERRIDE=str(profile / "openvrpaths.vrpath"))
+        def invoke(option):
+            subprocess.run([BUNDLED / BIN / "vrcmd", "--background", option],
+                           cwd=BUNDLED / BIN, env=env, check=True, timeout=3)
+
+        if action == "recenter":
+            # An open dashboard keeps its world-space transform. Ask it to
+            # place itself anew, even if the pose reset is unavailable.
+            invoke("--hidedashboard")
+            try:
+                invoke("--recenter")
+                time.sleep(0.25)
+            finally:
+                invoke("--showdashboard")
+        else:
+            invoke("--showdashboard")
+    elif (action == "register" and "register" in state) or (action == "remove" and "registered" in state):
+        # Valve initializes missing files without replacing the user's existing configuration.
+        subprocess.run([DECKARD / "steamvr_first_init.sh"], check=True, timeout=10)
+        operation = "adddriver" if action == "register" else "removedriver"
+        subprocess.run([BUNDLED / BIN / "vrpathreg", operation, PLUGIN],
+                       cwd=BUNDLED / BIN, check=True, timeout=15)
+    elif action in ACTIONS and "steam" in state:
+        subprocess.run(["/usr/bin/steam", ACTIONS[action]], check=True, timeout=20)
+    else:
+        raise ValueError("Unavailable VR setup action")
+
+
+def main():
+    home = Path.home()
+    runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+    if sys.argv[1:] == ["--probe"]:
+        if direct_display():
+            (runtime / "stella-vr-direct").touch()
+            return 0
+        return 1
+    if sys.argv[1:] == ["--prepare"]:
+        return 0 if prepare(home, runtime) else 1
+    with open(PORT, "r+b", buffering=0) as port:
+        buf = b""
+        while True:
+            state = {*devices(), *session(), *setup(home)}
+            for hand in ("left", "right"):
+                if hand not in state:
+                    state.discard(hand + "-active")
+                    state.discard(hand + "-search")
+            if {"panel", "usb", "native"}.issubset(state) and (runtime / "stella-vr-direct").exists():
+                state.add("direct")
+            if (runtime / "stella-frame-active").exists():
+                state.add("overlay")
+            port.write(("status " + " ".join(sorted(state)) + "\n").encode())
+            if not select.select([port], [], [], 3)[0]:
+                continue
+            data = port.read(256)
+            if not data:
+                return 0
+            buf += data
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                try:
+                    action = line.decode()
+                    request(action, state)
+                    if action in ("dashboard", "recenter"):
+                        port.write(f"ok {action}\n".encode())
+                except (ValueError, OSError, subprocess.SubprocessError) as error:
+                    print(f"VR setup: {error}", file=sys.stderr)
+                    port.write(b"error steam\n")
+            if len(buf) > 256:
+                return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

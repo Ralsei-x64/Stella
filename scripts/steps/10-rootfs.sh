@@ -16,9 +16,11 @@
 #      and its [image.rootfs] sha256/size equal our pins.
 #   4. the reconstructed rootfs.img sha256 == manifest sha256.
 set -euo pipefail
-. /src/scripts/config.env
+REPO=$(cd "$(dirname "$0")/../.." && pwd)
+WORK=${STEAMAC_WORK:-$REPO/work}
+. "$REPO/scripts/config.env"
 
-CACHE=/work/cache/rootfs/${STEAMOS_BUILDID}
+CACHE=$WORK/cache/rootfs/${STEAMOS_BUILDID}
 mkdir -p "$CACHE"
 cd "$CACHE"
 
@@ -37,7 +39,7 @@ size=$(stat -c %s "$bundle")
 sig_size=$(tail -c 8 "$bundle" | od -An -t u8 --endian=big | tr -d ' ')
 head -c $((size - sig_size - 8)) "$bundle" > bundle.sqfs
 tail -c $((sig_size + 8)) "$bundle" | head -c "$sig_size" > bundle.sig
-ca=/src/scripts/keys/steamdeck-images.pem
+ca=$REPO/scripts/keys/steamdeck-images.pem
 fp=$(openssl x509 -in "$ca" -noout -fingerprint -sha256 | cut -d= -f2)
 if [[ $fp != "$STEAMOS_CA_FP_SHA256" ]]; then
     log "CA fingerprint $fp does not match pinned $STEAMOS_CA_FP_SHA256"; exit 1
@@ -57,10 +59,10 @@ cp bundle/rootfs.img.caibx rootfs.img.caibx
 cp bundle/UUID rootfs.uuid
 log "manifest OK: sha256=$m_sha size=$m_size uuid=$(cat rootfs.uuid)"
 
-# --- reconstruct rootfs.img (skip if a verified copy is cached)
-if [[ -f rootfs.img.verified ]] && [[ $(cat rootfs.img.verified) == "$STEAMOS_ROOTFS_SHA256" ]] \
-   && [[ $(stat -c %s rootfs.img 2>/dev/null || echo 0) == "$STEAMOS_ROOTFS_SIZE" ]]; then
-    log "cached rootfs.img already verified"
+# --- reconstruct rootfs.img if its cached bytes fail verification
+if [[ -f rootfs.img && $(stat -c %s rootfs.img) == "$STEAMOS_ROOTFS_SIZE" ]] \
+   && echo "$STEAMOS_ROOTFS_SHA256  rootfs.img" | sha256sum -c --status -; then
+    log "cached rootfs.img SHA-256 verified"
 else
     rm -f rootfs.img.verified
     log "desync extract from $STEAMOS_IMAGES_URL/$STEAMOS_CHUNKS_STORE_PATH (10 GiB, takes a while)"
@@ -71,7 +73,7 @@ else
         -s "$STEAMOS_IMAGES_URL/$STEAMOS_CHUNKS_STORE_PATH/" \
         rootfs.img.caibx rootfs.img
     echo "$STEAMOS_ROOTFS_SHA256  rootfs.img" | sha256sum -c -
-    echo "$STEAMOS_ROOTFS_SHA256" > rootfs.img.verified
 fi
+echo "$STEAMOS_ROOTFS_SHA256" > rootfs.img.verified
 rm -f bundle.sqfs
 log "rootfs ready: $CACHE/rootfs.img"

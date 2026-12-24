@@ -25,6 +25,10 @@ set -euo pipefail
 # its presence alone does not establish the cause of a Wayland protocol error.
 unset LD_PRELOAD XDG_DESKTOP_PORTAL_DIR ENABLE_GAMESCOPE_WSI
 export DISABLE_GAMESCOPE_WSI=1
+# Use Plasma's portal backend on the nested session bus, including when
+# the user manager still has the Gaming Mode desktop environment.
+export XDG_CURRENT_DESKTOP=KDE
+source /usr/lib/steamac/desktop-flatpak
 export XDG_CONFIG_DIRS=/usr/lib/steamac/desktop-xdg:${XDG_CONFIG_DIRS:-/etc/xdg}
 
 # The display's mode: the connected virtio-gpu connector's preferred mode, which

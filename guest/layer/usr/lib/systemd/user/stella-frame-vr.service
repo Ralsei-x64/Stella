@@ -1,0 +1,33 @@
+# Native ARM64 SteamVR, without the Frame's hardware, firmware, or display power hooks.
+[Unit]
+Description=Steam Frame headset session for Stella
+ConditionKernelCommandLine=stella.frame_vr=1
+ConditionPathExists=%t/stella-frame-active
+PartOf=gamescope-session.target
+After=gamescope-session.service
+Before=steam.service
+
+[Service]
+Slice=session.slice
+EnvironmentFile=/usr/share/deckard/mesavars.sh
+Environment=STELLA_PSVR2_DIRECT=1
+Environment=VN_PERF=no_async_present
+Environment=VR_CONFIG_PATH=%h/.config/stella/psvr2
+Environment=VR_OVERRIDE=/opt/steamvr
+Environment=VR_PATHREG_OVERRIDE=%h/.config/stella/psvr2/openvrpaths.vrpath
+Environment=PSVR2_DEFAULT_BRIGHTNESS=0.35
+# The direct KMS swapchain bypasses gamescope's window system integration.
+UnsetEnvironment=ENABLE_GAMESCOPE_WSI
+Environment=DISABLE_GAMESCOPE_WSI=1
+# The optional CV motion estimator aborts the compositor on non-Qualcomm
+# hardware even with driver_cv disabled. Hide it only from this service.
+InaccessiblePaths=-/opt/steamvr/drivers/cv/bin/linuxarm64/libArcturusPerception.so
+ExecStartPre=/usr/share/deckard/steamvr_first_init.sh
+# Keep vrserver and its children in the main service. Let systemd stop them
+# together. Running vrstartup -shutdown while the OpenVR backend is active
+# tears down the display while the compositor is still presenting.
+WorkingDirectory=/opt/steamvr/bin/linuxarm64
+ExecStart=/bin/sh -ec './vrstartup && exec ./vrcmd --background --waitforquit'
+KillMode=control-group
+TimeoutStartSec=35
+TimeoutStopSec=8

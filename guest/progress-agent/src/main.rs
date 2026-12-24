@@ -21,6 +21,8 @@
 //!                                 window of that size, bare `focus desktop` = the session
 //!                                 ended without a system shutdown
 //!   alive <uptime_ms> <loadavg1>  heartbeat, once a second from agent start
+//!   memory-stats free=N available=N cached=N anon=N  first heartbeat and every
+//!                                 10 s thereafter, from /proc/meminfo in MiB
 //!   logs-begin / logs / logs-end / logs-failed   log bundle answering the
 //!                                 host's `collect-logs <id>` (collect.rs; the
 //!                                 launcher's Report a Problem)
@@ -31,19 +33,24 @@
 //!                                 memory and MemTotal - MemAvailable, both in KiB
 //!   game-proton <appid> <version>  once per run when compatdata version is readable:
 //!                                 first token of the first line, printable ASCII, <= 64 chars
-//!   game-gfx <appid> dxmt|vulkan  immediately after game-proton, from that Proton's DXMT marker
+//!   game-gfx <appid> dxmt|vulkan|gptk  immediately after game-proton, from the running tool
 //!   profiles-ok <sha256> applied|pending  exact received JSON digest; pending needs a Steam restart
 //!   game-exit <appid>             last Steam scope disappeared (games.rs);
 //!                                 app ids 0 and 769 are excluded from per-game statistics
-//!   cursor-ready                  port opened; host resends its cursor-track policy
+//!   cursor-ready                  port opened; host resends cursor and memory pressure policies
 //!   cursor 0|1                    the focused game's cursor visible (cursor.rs; DXMT path overlay)
 //!   cursor-image <w> <h> <xhot> <yhot> <base64>   the X cursor bitmap (BGRA), on change
 //!   cursor-pos <x> <y> <win_w> <win_h>           its position in the focused game's X window
+//!   cursor-report <appid> <x> <y> <win_w> <win_h>  known position, including blank cursors
 //!
 //! Host -> guest (same port): `collect-logs <id>`, served at any point of the
 //! lifecycle below (worker thread; the bundle goes out from the main loop);
 //! `compact-disk <id>` (compact.rs: root fstrim via fx-compact-disk.service so
-//! the Mac's sparse steamos.img reclaims SSD space); `freeze-game <appid>` /
+//! the Mac's sparse steamos.img reclaims SSD space); `reclaim-memory <id>`
+//! (compact.rs: root drop_caches + compact_memory via fx-reclaim-memory.service so
+//! free page reporting gives the freed RAM back to the Mac); `memory-pressure
+//! warning|critical|normal` (memory.rs: pause shader replay on a renewable 35 s lease,
+//! independent of reclaim); `freeze-game <appid>` /
 //! `thaw-game` / `still-background` (freeze.rs: pause the focused game while the
 //! launcher is in the background); `profiles <base64-json>`, `launch <appid>`,
 //! `restart-steam` (profiles.rs: serialized background worker);
@@ -120,6 +127,8 @@ mod freeze;
 mod games;
 mod profiles;
 mod keyboard;
+mod memory;
+mod replay;
 
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
@@ -337,14 +346,15 @@ fn serve_host(port: &mut Port, collector: &mut collect::Collector, freezer: &mut
         let line = line.trim();
         if let Some(enabled) = port::cursor_tracking(line) {
             cursor.set_tracking(enabled);
-            // Hide old state until the new snapshot (also when a host reconnects).
+            // Invalidate any previous cursor report until the new snapshot (also on reconnect).
             port.send_quiet("cursor 0");
             continue;
         }
         let (cmd, arg) = line.split_once(' ').map_or((line, ""), |(c, a)| (c, a.trim()));
         match cmd {
             "collect-logs" => collector.request(arg, port, games.diagnostic_appid()),
-            "compact-disk" => compact.request(arg),
+            "compact-disk" | "reclaim-memory" => compact.request(cmd, arg),
+            "memory-pressure" => memory::pressure(arg),
             "profiles" | "launch" | "restart-steam" => profiles.request(cmd, arg),
             "freeze-game" => match arg.parse::<u32>() {
                 // Only the game that has the focus (the host may be a step behind).
@@ -370,7 +380,7 @@ fn serve_host(port: &mut Port, collector: &mut collect::Collector, freezer: &mut
 fn report_boot(
     rep: &mut Reporter,
     focus: &mut focus::Focus,
-    heartbeat: Option<&alive::Heartbeat>,
+    mut heartbeat: Option<&mut alive::Heartbeat>,
     collector: &mut collect::Collector,
     freezer: &mut freeze::Freezer,
     games: &mut games::Games,
@@ -438,7 +448,7 @@ fn report_boot(
         collector.pump(&mut rep.port);
         focus.pump(&mut rep.port, false, names);
         cursor.pump(&mut rep.port);
-        if let Some(hb) = heartbeat {
+        if let Some(hb) = heartbeat.as_deref_mut() {
             if hb.pump(&mut rep.port) {
                 games.pump(Instant::now(), &mut rep.port, names);
             }
@@ -458,6 +468,13 @@ fn main() {
         Some("pad") => std::process::exit(pad::run()),
         Some("clipboard") => std::process::exit(clipboard::run()),
         Some("collect") => std::process::exit(collect::run_cli()),
+        Some("replay-memory") => {
+            if let Err(e) = replay::run() {
+                eprintln!("fx-progress: cannot isolate Steam shader replay: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
         _ => {}
     }
     let port_path = std::env::var("FX_PROGRESS_PORT").unwrap_or_else(|_| DEFAULT_PORT.into());
@@ -469,7 +486,7 @@ fn main() {
             return;
         }
     };
-    // Old hosts ignore this; new hosts resend their current cursor-track policy.
+    // Old hosts ignore this; new hosts resend their cursor and memory pressure policies.
     port.send_quiet("cursor-ready");
     install_signals();
     let home = std::env::var("HOME").unwrap_or_else(|_| "/home/steamos".into());
@@ -488,7 +505,7 @@ fn main() {
     // Desktop Mode: Plasma instead of Steam in this gamescope session (focus.rs).
     let desktop = std::env::var("GAMESCOPE_SESSION_TARGET").is_ok_and(|t| t == "plasma-session.target");
     let mut focus = focus::Focus::new(desktop);
-    let heartbeat = alive::Heartbeat::new();
+    let mut heartbeat = alive::Heartbeat::new();
     let mut collector = collect::Collector::new();
     let mut freezer = freeze::Freezer::new();
     let mut games = games::Games::new();
@@ -508,7 +525,7 @@ fn main() {
         rep.stage(Stage::Session, 100, "Session started");
         desktop_ready_pending = true;
     } else {
-        report_boot(&mut rep, &mut focus, heartbeat.as_ref(), &mut collector, &mut freezer, &mut games, &mut names, &profiles, &compact, &mut cursor_state);
+        report_boot(&mut rep, &mut focus, heartbeat.as_mut(), &mut collector, &mut freezer, &mut games, &mut names, &profiles, &compact, &mut cursor_state);
     }
     // Once after `ready` (or at agent start on a later session): current focus.
     focus.pump(&mut rep.port, true, &mut names);
@@ -540,7 +557,7 @@ fn main() {
                 eprintln!("fx-progress: ready: desktop on screen");
                 let _ = std::fs::write(ready_marker(), boot_id());
             }
-            if let Some(hb) = heartbeat.as_ref() {
+            if let Some(hb) = heartbeat.as_mut() {
                 if hb.pump(&mut rep.port) {
                     games.pump(Instant::now(), &mut rep.port, &mut names);
                 }

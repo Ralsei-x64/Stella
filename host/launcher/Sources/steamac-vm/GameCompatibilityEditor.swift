@@ -30,12 +30,15 @@ struct GameCompatibilityEditor: View {
         return matches.first { $0.id == chosenPreset }?.id ?? matches.first?.id ?? ""
     }
 
+    private let inset: CGFloat = 20
+    private var labelInset: CGFloat { inset + SettingsFormStyle.rowInset }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(verbatim: game.title).font(.title2.bold())
                 Text("Compatibility").foregroundStyle(.secondary)
-            }.padding([.horizontal, .top], 20)
+            }.padding(.horizontal, labelInset).padding(.top, 20)
             HStack {
                 Picker("Preset", selection: Binding(get: { selectedPreset }, set: { id in
                     guard let preset = presets.first(where: { $0.id == id }) else { return }
@@ -59,31 +62,48 @@ struct GameCompatibilityEditor: View {
                 }
                 Button("My presets…") { presetName = ""; editingPresets = true }
                     .popover(isPresented: $editingPresets) { personalPresets }
-            }.padding(.horizontal, 20).padding(.vertical, 10)
+            }.padding(.horizontal, labelInset).padding(.vertical, 10)
             if let detail = presets.first(where: { $0.id == selectedPreset })?.detail {
                 Text(verbatim: detail)
-                    .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 20).padding(.bottom, 8)
+                    .font(.caption).foregroundStyle(.secondary).padding(.horizontal, labelInset).padding(.bottom, 8)
             }
-            Picker("Compatibility controls", selection: $runtime) {
-                Text("Graphics").tag(false)
-                Text("Runtime").tag(true)
-            }.labelsHidden().pickerStyle(.segmented).padding(.horizontal, 20).padding(.bottom, 8)
+            HStack {
+                Picker("Compatibility controls", selection: $runtime) {
+                    Text("Graphics").tag(false)
+                    Text("Runtime").tag(true)
+                }.labelsHidden().pickerStyle(.segmented).fixedSize()
+                Spacer()
+                switch recommendations.rows[game.appid] {
+                case .loading:
+                    Text("Recommended: loading…").font(.caption).foregroundStyle(.secondary)
+                case .unavailable:
+                    Text("Recommended: unavailable").font(.caption).foregroundStyle(.secondary)
+                    Button("Retry") { recommendations.fetch(game.appid) }
+                case nil:
+                    Button("Get Recommendation") { recommendations.fetch(game.appid) }
+                case .found:
+                    EmptyView()
+                }
+            }
+            .padding(.horizontal, labelInset).padding(.bottom, 8)
             Form {
+                recommendation
                 if runtime { runtimeControls } else { graphicsControls }
             }
-            .formStyle(.grouped)
+            .stellaForm(inset: inset, rowPadding: 9)
             Divider()
             VStack(alignment: .leading, spacing: 6) {
-                Text("Launch options").font(.headline)
+                Text("Launch options").font(.headline).padding(.horizontal, SettingsFormStyle.rowInset)
                 TextField("Launch options", text: $draft.env).labelsHidden().textFieldStyle(.roundedBorder)
                     .font(.system(.body, design: .monospaced)).accessibilityIdentifier("game-launch-options")
                     .help("Use NAME=value words (up to 256 characters). Names must start with VKD3D_, DXVK_, PROTON_, WINE_, MESA_, RADV_, VK_, DXMT_, MTL_ or STEAMAC_; values may contain letters, digits and _.,:;+- only.")
                 if !valid {
                     Text("Use up to 256 characters of supported NAME=value assignments.")
-                        .font(.caption).foregroundStyle(.red)
+                        .font(.caption).foregroundStyle(.red).padding(.horizontal, SettingsFormStyle.rowInset)
                 }
                 HStack {
                     Text("Steam may need to restart to apply changes.").font(.caption).foregroundStyle(.secondary)
+                        .padding(.leading, SettingsFormStyle.rowInset)
                     Spacer()
                     Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                     Button("Apply") {
@@ -91,10 +111,10 @@ struct GameCompatibilityEditor: View {
                         dismiss()
                     }.keyboardShortcut(.defaultAction).disabled(!valid)
                 }
-            }.padding(16)
+            }.padding(.horizontal, inset).padding(.vertical, 16)
         }
-        .frame(width: 540, height: 590)
-        .onAppear { recommendations.fetch(game.appid) }
+        .frame(width: 560, height: 620)
+        .background { StellaPanelBackground() }
         .alert("Allow DXMT?", isPresented: $showSecurity) {
             Button("Allow DXMT") { settings.wmtr = true }
             Button("Cancel", role: .cancel) {}
@@ -140,7 +160,6 @@ struct GameCompatibilityEditor: View {
         } header: { Text("DirectX 12") } footer: {
             Text("Shader model and feature level change what vkd3d reports. Rendering still depends on the Vulkan driver.")
         }
-        recommendation
     }
 
     @ViewBuilder private var runtimeControls: some View {
@@ -155,7 +174,6 @@ struct GameCompatibilityEditor: View {
         } footer: {
             Text("Disable the microphone for games that stall when opening voice input. Proton writes its launch log to the SteamOS home folder.")
         }
-        recommendation
     }
 
     private func numbers(_ values: [String]) -> [(String, String)] {
@@ -174,8 +192,7 @@ struct GameCompatibilityEditor: View {
     }
 
     @ViewBuilder private var recommendation: some View {
-        switch recommendations.rows[game.appid] {
-        case .found(let row):
+        if case .found(let row) = recommendations.rows[game.appid] {
             Section("Community recommendation") {
                 HStack {
                     Text(verbatim: row.profile.summary).font(.caption)
@@ -185,11 +202,10 @@ struct GameCompatibilityEditor: View {
                         suggested.gpuVendor = draft.gpuVendor
                         suggested.microphoneAllowed = draft.microphoneAllowed
                         draft = suggested
+                        if suggested.gfx == "dxmt" && !settings.wmtr { showSecurity = true }
                     }.disabled(!row.usable)
                 }
             }
-        case .loading: Text("Recommended: loading…").font(.caption).foregroundStyle(.secondary)
-        default: EmptyView()
         }
     }
 

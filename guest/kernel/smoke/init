@@ -20,6 +20,9 @@ r test -e /dev/dri/renderD128
 r test -e /dev/fb0
 r test -e /dev/ntsync
 r test -e /dev/uhid
+r test -e /sys/bus/usb/drivers/usbhid
+r test -w /sys/devices/platform/vhci_hcd.0/attach
+r grep -q '^ss .* 004 ' /sys/devices/platform/vhci_hcd.0/status
 r test -e /dev/uinput
 r test -e /dev/udmabuf
 r test -e /dev/dma_heap/system
@@ -66,6 +69,12 @@ r grep -qw pids /sys/fs/cgroup/cgroup.controllers
 r test -e /sys/kernel/btf/vmlinux
 r test -d /sys/kernel/sched_ext
 r ip link show eth0
+# Allow a 1 ms window under TCG, which cannot model HVF wakeup latencies.
+if sh /idle-poll-test.sh /bin/idle-poll-probe 1000; then
+	echo "SMOKE ok    idle polling"
+else
+	echo "SMOKE FAIL  idle polling"
+fi
 dmesg | grep -iE 'virtio_gpu|\[drm\]|fbcon|frame buffer|gpio-keys|pl031|rtc-pl031|TSO|panic|BUG|Oops|WARNING' | sed 's/^/SMOKE dmesg /'
 echo "SMOKE done"
 poweroff -f

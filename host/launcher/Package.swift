@@ -1,5 +1,5 @@
 // swift-tools-version:6.0
-// steamac-vm: AppKit/Metal launcher for libkrun v1.19.6 (C API).
+// steamac-vm: AppKit/Metal launcher for libkrun v2.0.0 (C API).
 // libkrun headers/dylib location is supplied by build.sh (-Xcc -I / -Xlinker -L / rpath).
 import PackageDescription
 
@@ -14,6 +14,7 @@ let package = Package(
         .package(url: "https://github.com/sparkle-project/Sparkle.git", exact: "2.10.1"),
     ],
     targets: [
+        .target(name: "CPSVR2", linkerSettings: [.linkedFramework("IOKit")]),
         .systemLibrary(name: "CKrun", path: "Sources/CKrun"),
         // zstd decoder (sources fetched by fetch-zstd.sh into Sources/CZstd/zstd, included by czstd.c).
         .target(name: "CZstd", path: "Sources/CZstd", exclude: ["zstd"]),
@@ -37,7 +38,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "steamac-vm",
-            dependencies: ["CKrun", "CZstd", "CEnet", "CNanors", .product(name: "Sentry", package: "sentry-cocoa"),
+            dependencies: ["CPSVR2", "CKrun", "CZstd", "CEnet", "CNanors", .product(name: "Sentry", package: "sentry-cocoa"),
                            .product(name: "Sparkle", package: "Sparkle")],
             path: "Sources/steamac-vm",
             resources: [.copy("Brand")],

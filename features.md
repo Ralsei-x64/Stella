@@ -4,9 +4,13 @@ Stella runs SteamOS in a local virtual machine on an Apple silicon Mac. SteamOS 
 
 ## From first launch to your library
 
-Open Stella with an existing FX Steam Launcher disk, or choose **Create New Disk…**. When creating a disk, Stella downloads Valve’s SteamOS image, verifies its signature, and writes it to a disk image on your Mac. That image keeps your Steam installation, settings, and locally installed games between sessions.
+Choose **Install SteamOS** or **Use an Existing Disk**. Stella can open an existing FX Steam Launcher disk in place. When creating a disk, Stella downloads Valve’s SteamOS image, verifies its signature, and writes it to a disk image on your Mac. That image keeps your Steam installation, settings, and locally installed games between sessions. You can stop the download and resume it later.
 
-At startup, Stella boots Linux, mounts the SteamOS disk, and starts Steam in Gaming Mode. The progress bar follows those milestones until the Steam interface is ready. **Settings → General → Verbose boot and shutdown** shows the live log. From Steam’s power menu, **Switch to Desktop** opens the KDE Plasma desktop in the same virtual machine.
+Stella starts Steam in Gaming Mode by default. Select **Boot to Desktop Mode** during setup or under **Settings → General** to start in KDE Plasma on the next boot. **Return to Gaming Mode** switches back for the rest of the session. Steam’s power menu also offers **Switch to Desktop**. A dedicated Frame VR boot takes priority over the desktop preference.
+
+### Flatpak apps
+
+In Desktop Mode, open **Discover** and choose an app from Flathub. Look for apps that support ARM64 (aarch64). Installed apps appear in Plasma’s application launcher. You can also use Konsole to run `flatpak remote-ls flathub --app`, then `flatpak install --user flathub APP_ID` and `flatpak run APP_ID` with the app’s ID. Flatpak keeps your installations on the SteamOS disk between boots.
 
 ## CPU and unified memory
 
@@ -42,6 +46,8 @@ For compatible Windows games, Proton provides the Windows environment inside Ste
 
 ## Per-game compatibility
 
+**Settings → Shaders** controls the shared shader cache, background compilation indicator, and asynchronous compilation. You can clear one game’s shaders or the entire cache. Clearing a cache can cause stutter the next time a game compiles those shaders.
+
 Under **Settings → Compatibility**, click **Compatibility…** beside a title. Open **Preset** and look under **For this game** for its compatibility settings. Choose a preset, inspect the values, then click **Apply**. Each title keeps its own settings.
 
 | Game | What its preset does |
@@ -59,7 +65,11 @@ Under **Settings → Compatibility**, click **Compatibility…** beside a title.
 
 ## Displays, controls, and sound
 
-With **Settings → Display → Guest display follows the window size** enabled, SteamOS resizes with the window. In fullscreen, Stella uses the active monitor’s pixel dimensions within the virtual display’s limits. On a MacBook with a notch, it uses the area below the camera. Desktop Mode follows the same window size and uses the refresh rate selected under **Settings → Display → Refresh rate**, including 120 and 144 Hz. A fixed guest resolution lets you keep the same rendering workload when moving between displays.
+With **Settings → Display → Guest display follows the window size** enabled, SteamOS resizes with the window. In fullscreen, Stella uses the active monitor’s pixel dimensions within the virtual display’s limits. On a MacBook you can choose whether to use the area behind the notch.
+
+Under **Settings → Display → Refresh rate**, select a fixed rate up to **360 Hz** or **Match Display**. Restart the VM to apply the choice. Match Display follows the screen containing the Stella window as you move it, even at a fixed guest resolution. On variable-refresh displays it uses the fastest refresh the active mode reports. The virtual display rate applies in Gaming Mode and Desktop Mode. Actual game frame rates depend on the game and hardware.
+
+Stella leaves Bluetooth microphones off by default to preserve stereo playback on AirPods and other headsets. For voice chat, choose the Mac’s built-in microphone or a USB microphone in macOS Sound settings. If a Bluetooth headset is the selected input, SteamOS receives silence until you choose another input or enable **Settings → Sound → Allow Bluetooth microphone** and restart the VM. Using a headset microphone can lower playback quality.
 
 **Close overlay apps while Stella runs** is an optional Display setting for direct Metal presentation. It quits Alcove while Stella is visible in fullscreen and reopens it when you leave that Space, turn the setting off, or quit Stella. It only reopens an app Stella closed.
 
@@ -68,6 +78,30 @@ With **Settings → Display → Guest display follows the window size** enabled,
 With Discord open on your Mac, **Settings → General → Discord Rich Presence** shows **Steam Library** while you browse Steam and the game title and Steam cover art while you play, with Stella’s logo as a small badge. Both cards show elapsed time and link to Stella’s GitHub repository. Discord shows the **Stella on GitHub** button to other people viewing your activity. You can turn it off during a game.
 
 The pointer follows the Mac cursor in Steam. Games can capture it for relative movement, such as looking around in first person. **Settings → Mouse** controls capture and cursor size. **Controller** maps connected gamepads for SteamOS, and **Sound** lets playback follow the Mac’s default output or use a specific device.
+
+## PlayStation VR2 and Steam Frame
+
+**Settings → VR** controls experimental headset sharing. It starts off. The Mac needs a powered PS VR2 PC adapter, a USB 3 connection and a DisplayPort connection. A Mac that cannot drive the headset as a separate display cannot present the VR view.
+
+1. Connect the adapter, power on the headset and open **Mac Displays**. Extend the desktop to **PS VR2** at 4000 × 2040. Keep another display as the main display. Use 120 Hz if available.
+2. Choose **Enable PS VR2 and Select Steam Frame**. If Frame is already selected, turn on **PlayStation VR2**. Restart the VM. Switching to Valve’s ARM64 Frame client may download about 1 GB. Sign in with **Remember me** in Gaming Mode.
+3. Return to **Settings → VR**. Check the Mac and SteamOS columns. **Show SteamOS in both eyes** puts the same SteamOS window in each lens, including the Frame client. This fixed screen follows your head. It has no positional tracking and needs no SteamVR registration. Turn it off in this tab to leave the panel blank until a VR app uses it.
+4. For immersive VR, select **Register PS VR2 Driver** once. This adds the included [Monado SteamVR plugin](https://monado.freedesktop.org/steamvr.html) to the SteamOS user’s driver list. You can remove it from the same tab.
+5. When the headset and driver checks pass, choose **Restart in Frame VR**. This starts the native SteamVR included in SteamOS before the Steam interface so it can take control of the headset display. Put on the headset and move it to wake SteamVR. The Mac window shows the left eye. If you only see the background, choose **Show Steam Dashboard** or face forward and select **Recenter View** in **Settings → VR**. **Restart in Window** returns to the regular session. You can switch the Steam client back in **Advanced**.
+6. To use the Sense controllers, pair both in **Mac Bluetooth**, enable **Share Sense controllers** and turn them on before starting Frame VR. They stay paired with macOS and leave the four regular gamepad slots available. If you connected one after startup, choose **Restart in Frame VR**.
+7. Hold the controllers apart, pointed forward and slightly below eye level for several seconds. Check **Settings → VR → Optical tracking**. Each checkmark means SteamVR has a measured position and wrist rotation for that hand. Bluetooth and SteamOS detection alone are insufficient. If tracking drops, bring the ring back into view of both lower cameras.
+
+Use either trigger to select items in the dashboard. The PS buttons map to System, Cross and Circle to A and B, and Square and Triangle to D-pad left and up. If pointing drifts, face forward with both controllers pointing ahead and choose **Recenter View**.
+
+**Experimental Sense tracking** uses the headset’s infrared detector for position and each controller’s motion sensors for rotation. Only the overlapping view of the lower camera pair is supported. Hands outside that area, occluded rings and strong infrared sources can interrupt tracking. The preview uses a reference camera calibration. Accuracy on physical controllers still needs verification.
+
+**Open in Frame VR when the headset is connected** starts an immersive session when you launch Stella with PS VR2 sharing and the Frame client enabled. The dedicated VR preview enables this option by default. Standard Stella leaves it off. A regular VM restart always returns to the window.
+
+**SteamVR direct mode is experimental.** The headset session uses MoltenVK for one boot and keeps a separate SteamVR profile in `~/.config/stella/psvr2` in SteamOS. The virtual display resolution stays fixed while the Mac window scales the mirror. A normal restart restores your selected graphics driver. If the headset is missing at startup, Stella returns to the regular window. The dashboard can enter standby when the headset rests on a desk. The Mac panel’s refresh rate can be higher than the frame rate the VM delivers.
+
+For manual setup, enable only **PlayStation VR2** and keep your current Steam client. The command-line equivalents are `--psvr2` and `--no-psvr2`. Add `--steam-client frame` to select Frame for that launch. Headless sessions have no Mac display window or controller input. `--no-gamepad` also disables Sense input.
+
+The display row reports the Mac panel and the guest’s reserved virtual connector separately. A green check confirms detection. Tracking, compositor output and controller behavior still depend on the headset, the driver and virtual GPU support. Audio follows Stella’s regular **Sound** settings. The guest receives no access to other Bluetooth devices or USB ports. See [driver build and verification](guest/psvr2/README.md).
 
 ## Storage, suspend, and streaming
 

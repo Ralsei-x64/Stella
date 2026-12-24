@@ -1,0 +1,61 @@
+From: steamac <steamac@local>
+Subject: [PATCH] rutabaga_gfx: patch the pinned crate and retain Venus INFO in
+ warning logs
+
+Use the checksum-verified Rutabaga 0.1.90 crate as a local Cargo override.
+Rutabaga now installs virglrenderer's level-aware callback itself. Keep
+Venus INFO visible in SteamAC's default warning log because it carries
+the cause when a guest ring turns fatal.
+---
+ Cargo.lock                             | 2 --
+ Cargo.toml                             | 4 ++++
+ src/rutabaga_gfx/src/virgl_renderer.rs | 2 +-
+ 3 files changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index c57f3180..8a15aa14 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1356,8 +1356,6 @@ checksum = "b39cdef0fa800fc44525c84ccb54a029961a8215f9619753635a9c0d2538d46d"
+ [[package]]
+ name = "rutabaga_gfx"
+ version = "0.1.90"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "70cb7d48fd9a6b612304826130dfa1d777f4c31a956d42f1a4045d24c7dd172f"
+ dependencies = [
+  "cfg-if",
+  "libc",
+diff --git a/Cargo.toml b/Cargo.toml
+index fb391049..c0297f35 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -18,6 +18,7 @@ members = [
+     "src/whp",
+ ]
+ exclude = [
++    "src/rutabaga_gfx",
+     # Binding clients pick a linking mode per consuming application, so they
+     # have no single valid configuration for a workspace-wide build.
+     "bindings/init-blob-via-cdylib",
+@@ -29,6 +30,9 @@ exclude = [
+ resolver = "2"
+ #panic = "abort"
+
++[patch.crates-io]
++rutabaga_gfx = { path = "src/rutabaga_gfx" }
++
+ [workspace.dependencies]
+ ffier = "0.4.1"
+ ffier-builtins = "0.4.1"
+diff --git a/src/rutabaga_gfx/src/virgl_renderer.rs b/src/rutabaga_gfx/src/virgl_renderer.rs
+index 154337d5..60fb1a38 100644
+--- a/src/rutabaga_gfx/src/virgl_renderer.rs
++++ b/src/rutabaga_gfx/src/virgl_renderer.rs
+@@ -309,6 +309,6 @@ extern "C" fn log_callback(
+         VIRGL_LOG_LEVEL_DEBUG => Level::Debug,
+         VIRGL_LOG_LEVEL_WARNING => Level::Warn,
+         VIRGL_LOG_LEVEL_ERROR => Level::Error,
+-        VIRGL_LOG_LEVEL_INFO => Level::Info,
++        VIRGL_LOG_LEVEL_INFO => Level::Warn,
+         _ => Level::Trace,
+     };

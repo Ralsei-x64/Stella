@@ -1,0 +1,99 @@
+diff --git a/src/devices/src/virtio/snd/audio_backends/coreaudio.rs b/src/devices/src/virtio/snd/audio_backends/coreaudio.rs
+index a0d16e6..f4eb8bc 100644
+--- a/src/devices/src/virtio/snd/audio_backends/coreaudio.rs
++++ b/src/devices/src/virtio/snd/audio_backends/coreaudio.rs
+@@ -977,6 +977,45 @@ fn object_property<T: Copy + Default>(
+     (status == 0).then_some(value)
+ }
+ 
++// Opening the Bluetooth input switches AirPods (and other headsets) to
++// hands-free audio even when the guest is only probing its microphone.
++// Keep the guest clock running on silent capture until the default input
++// is usable. Never change either system device on the user's behalf.
++fn capture_input() -> Option<AudioObjectID> {
++    let device: AudioObjectID = object_property(
++        kAudioObjectSystemObject,
++        kAudioHardwarePropertyDefaultInputDevice,
++        kAudioObjectPropertyScopeGlobal,
++    )
++    .filter(|d| *d != 0)?;
++    let allow = std::env::var_os("STELLA_BLUETOOTH_MIC").as_deref() == Some(std::ffi::OsStr::new("1"));
++    let transport = object_property(
++        device,
++        u32::from_be_bytes(*b"tran"),
++        kAudioObjectPropertyScopeGlobal,
++    );
++    capture_allowed(transport, allow).then_some(device)
++}
++
++fn capture_allowed(transport: Option<u32>, allow_bluetooth: bool) -> bool {
++    // kAudioDevicePropertyTransportType may be unavailable during a device change.
++    // Wait for the next probe rather than starting an unidentified microphone.
++    allow_bluetooth || transport.is_some_and(|t| {
++        t != u32::from_be_bytes(*b"blue") && t != u32::from_be_bytes(*b"blea")
++    })
++}
++
++#[test]
++fn bluetooth_capture_requires_opt_in() {
++    for transport in [None, Some(u32::from_be_bytes(*b"blue")), Some(u32::from_be_bytes(*b"blea"))] {
++        assert!(!capture_allowed(transport, false));
++        assert!(capture_allowed(transport, true));
++    }
++    for transport in [*b"bltn", *b"usb ", *b"virt"] {
++        assert!(capture_allowed(Some(u32::from_be_bytes(transport)), false));
++    }
++}
++
+ /// Aligned backing storage also handles AudioBufferList's pointer-sized fields.
+ fn property_bytes(device: AudioObjectID, selector: u32) -> Option<Vec<u8>> {
+     let addr = property_address(selector, kAudioObjectPropertyScopeOutput);
+@@ -1907,13 +1946,9 @@ impl HostStream {
+                 // fifo_bytes: update_latency() below, once the unit knows its device.
+             }
+             Direction::Input => {
+-                let device: AudioObjectID = object_property(
+-                    kAudioObjectSystemObject,
+-                    kAudioHardwarePropertyDefaultInputDevice,
+-                    kAudioObjectPropertyScopeGlobal,
+-                )
+-                .filter(|d| *d != 0)
+-                .ok_or_else(|| Error::UnexpectedAudioBackendError("no input device".into()))?;
++                let device = capture_input().ok_or_else(|| {
++                    Error::UnexpectedAudioBackendError("no eligible input device".into())
++                })?;
+                 unit.set(
+                     kAudioOutputUnitProperty_CurrentDevice,
+                     kAudioUnitScope_Global,
+@@ -2071,13 +2106,8 @@ impl HostStream {
+         let (Some(unit), Some(fmt)) = (self.unit.as_ref(), self.format) else {
+             return;
+         };
+-        let default: AudioObjectID = object_property(
+-            kAudioObjectSystemObject,
+-            kAudioHardwarePropertyDefaultInputDevice,
+-            kAudioObjectPropertyScopeGlobal,
+-        )
+-        .unwrap_or(0);
+-        if !unit.started || default == 0 || default == unit.current_device() {
++        let default = capture_input();
++        if !unit.started || default == Some(unit.current_device()) {
+             return;
+         }
+         self.stop_unit();
+@@ -2597,12 +2627,9 @@ impl CoreAudioBackend {
+                                 host.shared.ring.clear();
+                                 host.shared.input_progress.reset();
+                                 host.guest_format = Some(fmt);
+-                                let device: AudioObjectID = object_property(
+-                                    kAudioObjectSystemObject,
+-                                    kAudioHardwarePropertyDefaultInputDevice,
+-                                    kAudioObjectPropertyScopeGlobal,
+-                                )
+-                                .unwrap_or(0);
++                                let Some(device) = capture_input() else {
++                                    return Err("no eligible input device (Bluetooth mic off or unavailable)".into());
++                                };
+                                 let (permission, name) = microphone_permission();
+                                 *host.shared.capture_device.lock().unwrap() = format!(
+                                     "input device {device} '{}', microphone permission {name}",

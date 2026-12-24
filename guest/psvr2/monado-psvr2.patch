@@ -1,0 +1,898 @@
+Subject: [PATCH] steamvr: track PS VR2 and track Sense controllers in Steam Frame
+
+--- a/src/xrt/drivers/CMakeLists.txt
++++ b/src/xrt/drivers/CMakeLists.txt
+@@ -243,6 +243,8 @@
+ 	add_library(
+ 		drv_psvr2 STATIC
+ 		psvr2/psvr2.c
++		psvr2/sense_tracking.c
++		psvr2/sense_tracking.h
+ 		psvr2/psvr2.h
+ 		psvr2/psvr2_interface.h
+ 		psvr2/psvr2_prober.c
+
+--- a/src/xrt/drivers/psvr2/psvr2.h
++++ b/src/xrt/drivers/psvr2/psvr2.h
+@@ -25,6 +25,7 @@
+ #include "xrt/xrt_device.h"
+ #include "xrt/xrt_prober.h"
+ #include "xrt/xrt_tracking.h"
++#include "sense_tracking.h"
+ 
+ #include "os/os_threading.h"
+ #include "os/os_time.h"
+@@ -206,6 +207,7 @@
+ 
+ 	/* SLAM input data */
+ 	uint32_t last_slam_vts_us;      //< Last slam timestamp, in microseconds
++	struct sense_tracker sense;
+ 	struct xrt_pose last_slam_pose; //< Last SLAM pose reading
+ 
+ 	struct xrt_pose slam_correction_pose;
+
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
+@@ -16,6 +16,10 @@
+ #include <cassert>
+ #include <array>
+ #include <thread>
++#include <atomic>
++#include <mutex>
++#include <pthread.h>
++#include "../../drivers/psvr2/sense_tracking.h"
+ 
+ #include "math/m_api.h"
+ #include "ovrd_log.hpp"
+@@ -369,14 +373,16 @@
+ class CDeviceDriver_Monado_Controller : public vr::ITrackedDeviceServerDriver
+ {
+ public:
+-	CDeviceDriver_Monado_Controller(struct xrt_instance *xinst, struct xrt_device *xdev, enum xrt_hand hand)
+-	    : m_xdev(xdev), m_hand(hand)
++	CDeviceDriver_Monado_Controller(struct xrt_instance *xinst, struct xrt_device *xdev, enum xrt_hand hand,
++	                                 struct xrt_device *head)
++	    : m_xdev(xdev), m_head(head), m_hand(hand)
+ 	{
+ 		ovrd_log("Creating Controller %s\n", xdev->str);
+ 
+ 		m_handed_controller = true;
+ 
+-		m_emulate_index_controller = debug_get_bool_option_emulate_index_controller();
++		m_emulate_index_controller =
++		    xdev->name != XRT_DEVICE_PSSENSE && debug_get_bool_option_emulate_index_controller();
+ 
+ 		if (m_emulate_index_controller) {
+ 			ovrd_log("Emulating Index Controller\n");
+@@ -391,6 +397,10 @@
+ 		strncpy(m_sSerialNumber, xdev->serial, XRT_DEVICE_NAME_LEN);
+ 
+ 		switch (this->m_xdev->name) {
++		case XRT_DEVICE_PSSENSE:
++			m_render_model = hand == XRT_HAND_LEFT ? "{frame_controller}frame_controller_left"
++			                                       : "{frame_controller}frame_controller_right";
++			break;
+ 		case XRT_DEVICE_INDEX_CONTROLLER:
+ 			if (hand == XRT_HAND_LEFT) {
+ 				m_render_model =
+@@ -436,7 +446,12 @@
+ 		vr::VRServerDriverHost()->TrackedDeviceAdded(GetSerialNumber().c_str(),
+ 		                                             vr::TrackedDeviceClass_Controller, this);
+ 	}
+-	virtual ~CDeviceDriver_Monado_Controller() {}
++	virtual ~CDeviceDriver_Monado_Controller()
++	{
++		if (m_poseUpdateThread) {
++			Deactivate();
++		}
++	}
+ 
+ 	void
+ 	AddControl(const char *steamvr_control_path,
+@@ -736,6 +751,38 @@
+ 		}
+ 	}
+ 
++	// Frame has a D-pad on the left controller and ABXY on the right.
++	void
++	AddSenseControls()
++	{
++		AddControl("/input/system/click", XRT_INPUT_PSSENSE_PS_CLICK, nullptr);
++		if (m_hand == XRT_HAND_LEFT) {
++			AddControl("/input/view/click", XRT_INPUT_PSSENSE_SHARE_CLICK, nullptr);
++			AddControl("/input/dpad_left/click", XRT_INPUT_PSSENSE_SQUARE_CLICK, nullptr);
++			AddControl("/input/dpad_left/touch", XRT_INPUT_PSSENSE_SQUARE_TOUCH, nullptr);
++			AddControl("/input/dpad_up/click", XRT_INPUT_PSSENSE_TRIANGLE_CLICK, nullptr);
++			AddControl("/input/dpad_up/touch", XRT_INPUT_PSSENSE_TRIANGLE_TOUCH, nullptr);
++		} else {
++			AddControl("/input/menu/click", XRT_INPUT_PSSENSE_OPTIONS_CLICK, nullptr);
++			AddControl("/input/a/click", XRT_INPUT_PSSENSE_CROSS_CLICK, nullptr);
++			AddControl("/input/a/touch", XRT_INPUT_PSSENSE_CROSS_TOUCH, nullptr);
++			AddControl("/input/b/click", XRT_INPUT_PSSENSE_CIRCLE_CLICK, nullptr);
++			AddControl("/input/b/touch", XRT_INPUT_PSSENSE_CIRCLE_TOUCH, nullptr);
++		}
++		AddControl("/input/trigger/value", XRT_INPUT_PSSENSE_TRIGGER_VALUE, nullptr);
++		AddControl("/input/trigger/click", XRT_INPUT_PSSENSE_TRIGGER_CLICK, nullptr);
++		AddControl("/input/trigger/touch", XRT_INPUT_PSSENSE_TRIGGER_TOUCH, nullptr);
++		AddControl("/input/grip/click", XRT_INPUT_PSSENSE_SQUEEZE_CLICK, nullptr);
++		AddControl("/input/grip/touch", XRT_INPUT_PSSENSE_SQUEEZE_TOUCH, nullptr);
++		AddControl("/input/grip/value", XRT_INPUT_PSSENSE_SQUEEZE_PROXIMITY_FLOAT, nullptr);
++		AddControl("/input/thumbstick/click", XRT_INPUT_PSSENSE_THUMBSTICK_CLICK, nullptr);
++		AddControl("/input/thumbstick/touch", XRT_INPUT_PSSENSE_THUMBSTICK_TOUCH, nullptr);
++		MonadoInputComponent x = {true, true, false}, y = {true, false, true};
++		AddControl("/input/thumbstick/x", XRT_INPUT_PSSENSE_THUMBSTICK, &x);
++		AddControl("/input/thumbstick/y", XRT_INPUT_PSSENSE_THUMBSTICK, &y);
++		AddOutputControl(XRT_OUTPUT_NAME_PSSENSE_VIBRATION, "/output/haptic");
++	}
++
+ 	void
+ 	AddMonadoControls()
+ 	{
+@@ -761,14 +808,24 @@
+ 	PoseUpdateThreadFunction()
+ 	{
+ 		ovrd_log("Starting controller pose update thread for %s\n", m_xdev->str);
++		int active = -1;
+ 
+ 		while (m_poseUpdating) {
+ 			//! @todo figure out the best pose update rate
+ 			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+ 
+ 			if (m_unObjectId != vr::k_unTrackedDeviceIndexInvalid) {
+-				vr::VRServerDriverHost()->TrackedDevicePoseUpdated(m_unObjectId, GetPose(),
+-				                                                   sizeof(vr::DriverPose_t));
++				auto pose = GetPose();
++				vr::VRServerDriverHost()->TrackedDevicePoseUpdated(m_unObjectId, pose, sizeof(pose));
++				// stella-vr checks the current vrserver's pose threads in procfs.
++				// Keep this out of the hot path except on state changes.
++				int state = pose.poseIsValid ? 1 : (m_hasDetector ? 0 : -1);
++				if (m_xdev->name == XRT_DEVICE_PSSENSE && active != state) {
++					active = state;
++					const char *name = m_hand == XRT_HAND_LEFT ? "stella-sense-l" : "stella-sense-r";
++					const char *waiting = m_hand == XRT_HAND_LEFT ? "sense-wait-l" : "sense-wait-r";
++					pthread_setname_np(pthread_self(), active > 0 ? name : active == 0 ? waiting : "sense-idle");
++				}
+ 			}
+ 		}
+ 
+@@ -814,7 +871,14 @@
+ 		m_pose.result = vr::TrackingResult_Uninitialized;
+ 		m_pose.willDriftInYaw = !m_xdev->supported.position_tracking;
+ 
+-		if (m_emulate_index_controller) {
++		if (m_xdev->name == XRT_DEVICE_PSSENSE) {
++			m_input_profile = "{frame_controller}/input/frame_controller_profile.json";
++			m_controller_type = "frame_controller";
++			vr::VRProperties()->SetStringProperty(m_ulPropertyContainer, vr::Prop_ControllerType_String, m_controller_type);
++			vr::VRProperties()->SetStringProperty(m_ulPropertyContainer, vr::Prop_TrackingSystemName_String, "monado");
++			vr::VRProperties()->SetStringProperty(m_ulPropertyContainer, vr::Prop_SerialNumber_String, m_sSerialNumber);
++			vr::VRProperties()->SetStringProperty(m_ulPropertyContainer, vr::Prop_ManufacturerName_String, "Sony");
++		} else if (m_emulate_index_controller) {
+ 			m_input_profile = std::string("{indexcontroller}/input/index_controller_profile.json");
+ 			m_controller_type = "knuckles";
+ 			if (m_hand == XRT_HAND_LEFT) {
+@@ -844,7 +908,10 @@
+ 		// clang-format on
+ 
+ 		m_input_controls.clear();
+-		if (m_emulate_index_controller) {
++		m_output_controls.clear();
++		if (m_xdev->name == XRT_DEVICE_PSSENSE) {
++			AddSenseControls();
++		} else if (m_emulate_index_controller) {
+ 			AddEmulatedIndexControls();
+ 		} else {
+ 			AddMonadoControls();
+@@ -852,6 +919,9 @@
+ 
+ 		ovrd_log("Controller %d activated\n", m_unObjectId);
+ 
++		m_aligned = false;
++		m_sampleTime = 0;
++		m_poseUpdating = true;
+ 		m_poseUpdateThread = new std::thread(&CDeviceDriver_Monado_Controller::PoseUpdateThreadFunction, this);
+ 		if (!m_poseUpdateThread) {
+ 			ovrd_log("Unable to create pose updated thread for %s\n", m_xdev->str);
+@@ -866,8 +936,16 @@
+ 	{
+ 		ovrd_log("deactivate controller\n");
+ 		m_poseUpdating = false;
+-		m_poseUpdateThread->join();
++		if (m_poseUpdateThread) {
++			m_poseUpdateThread->join();
++			delete m_poseUpdateThread;
++			m_poseUpdateThread = nullptr;
++		}
++		if (m_xdev && m_xdev->name == XRT_DEVICE_PSSENSE) {
++			stella_sense_flash(m_xdev, 0, os_monotonic_get_ns());
++		}
+ 		m_unObjectId = vr::k_unTrackedDeviceIndexInvalid;
++		m_ulPropertyContainer = vr::k_ulInvalidPropertyContainer;
+ 	}
+ 
+ 	void
+@@ -897,6 +975,7 @@
+ 	GetPose()
+ 	{
+ 		// monado predicts pose "now", see xrt_device_get_tracked_pose
++		std::lock_guard<std::mutex> lock(m_poseMutex);
+ 		m_pose.poseTimeOffset = 0;
+ 
+ 		m_pose.poseIsValid = true;
+@@ -906,7 +985,9 @@
+ 		enum xrt_input_name grip_name;
+ 
+ 		//! @todo better method to find grip name
+-		if (m_xdev->name == XRT_DEVICE_VIVE_WAND) {
++		if (m_xdev->name == XRT_DEVICE_PSSENSE) {
++			grip_name = XRT_INPUT_PSSENSE_GRIP_POSE;
++		} else if (m_xdev->name == XRT_DEVICE_VIVE_WAND) {
+ 			grip_name = XRT_INPUT_VIVE_GRIP_POSE;
+ 		} else if (m_xdev->name == XRT_DEVICE_INDEX_CONTROLLER) {
+ 			grip_name = XRT_INPUT_INDEX_GRIP_POSE;
+@@ -929,7 +1010,7 @@
+ 
+ 		timepoint_ns now_ns = os_monotonic_get_ns();
+ 
+-		struct xrt_space_relation rel;
++		struct xrt_space_relation rel = {};
+ 		xrt_device_get_tracked_pose(m_xdev, grip_name, now_ns, &rel);
+ 
+ 		struct xrt_pose *offset = &m_xdev->tracking_origin->initial_offset;
+@@ -940,6 +1021,9 @@
+ 		m_relation_chain_resolve(&chain, &rel);
+ 
+ 		apply_pose(&rel, &m_pose);
++		if (m_xdev->name == XRT_DEVICE_PSSENSE) {
++			PlaceSenseController(now_ns, rel);
++		}
+ 
+ #ifdef DUMP_POSE_CONTROLLERS
+ 		ovrd_log("get controller %d pose %f %f %f %f, %f %f %f\n", m_unObjectId, m_pose.qRotation.x,
+@@ -957,8 +1041,18 @@
+ 	}
+ 
+ 	void
++	Recenter()
++	{
++		std::lock_guard<std::mutex> lock(m_poseMutex);
++		m_aligned = false;
++	}
++
++	void
+ 	RunFrame()
+ 	{
++		if (m_unObjectId == vr::k_unTrackedDeviceIndexInvalid) {
++			return;
++		}
+ 		m_xdev->update_inputs(m_xdev);
+ 
+ 
+@@ -1100,7 +1194,7 @@
+ 	struct xrt_device *m_xdev;
+ 	vr::DriverPose_t m_pose;
+ 	vr::TrackedDeviceIndex_t m_unObjectId;
+-	vr::PropertyContainerHandle_t m_ulPropertyContainer;
++	vr::PropertyContainerHandle_t m_ulPropertyContainer = vr::k_ulInvalidPropertyContainer;
+ 
+ 	bool m_emulate_index_controller = false;
+ 
+@@ -1113,6 +1207,91 @@
+ 	char m_sSerialNumber[XRT_DEVICE_NAME_LEN];
+ 	char m_sModelNumber[MODELNUM_LEN];
+ 
++	// Inertial orientation and independent optical translation. Resolve the
++	// detector measurement with the head transform at exposure, not at draw
++	// time. Head movement between exposures must not move a stationary hand.
++	void
++	PlaceSenseController(timepoint_ns now, const xrt_space_relation &rel)
++	{
++		sense_observation obs = {};
++		bool measured = m_pose.poseIsValid &&
++		                stella_sense_query(m_head, m_hand == XRT_HAND_LEFT ? 0 : 1, now, &obs);
++		m_hasDetector = obs.detector_live;
++		stella_sense_flash(m_xdev, obs.flash_ns, now);
++		m_pose.deviceIsConnected = m_pose.poseIsValid;
++		m_pose.poseIsValid = false;
++		m_pose.result = vr::TrackingResult_Running_OutOfRange;
++		if (!measured) {
++			m_sampleTime = 0;
++			m_velocity = {};
++			copy_vec3(&m_velocity, m_pose.vecVelocity);
++			return;
++		}
++
++		if (obs.sample_ns != m_sampleTime || !m_aligned) {
++			xrt_space_relation head = {};
++			if (xrt_device_get_tracked_pose(m_head, XRT_INPUT_GENERIC_HEAD_POSE, obs.sample_ns, &head) != XRT_SUCCESS ||
++			    !(head.relation_flags & XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT) ||
++			    !(head.relation_flags & XRT_SPACE_RELATION_POSITION_TRACKED_BIT)) {
++				return;
++			}
++			const auto &q = head.pose.orientation;
++			if (!m_aligned) {
++				const auto &wrist = rel.pose.orientation;
++				if (q.y * q.y + q.w * q.w < 0.001f || wrist.y * wrist.y + wrist.w * wrist.w < 0.001f) {
++					return;
++				}
++				xrt_quat yaw = {0, q.y, 0, q.w};
++				xrt_quat inverse = {0, -wrist.y, 0, wrist.w};
++				math_quat_normalize(&yaw);
++				math_quat_normalize(&inverse);
++				math_quat_rotate(&yaw, &inverse, &m_yawOffset);
++				m_aligned = true;
++			}
++			xrt_vec3 local = {obs.center.x, obs.center.y, obs.center.z};
++			xrt_vec3 arm;
++			math_quat_rotate_vec3(&q, &local, &arm);
++			auto measured_pos = m_vec3_add(head.pose.position, arm);
++			float dt = (obs.sample_ns - m_sampleTime) * 1e-9f;
++			if (m_sampleTime && dt > 0.005f && dt <= 0.13f) {
++				auto prediction = m_vec3_add(m_position, m_vec3_mul_scalar(m_velocity, dt));
++				auto delta = m_vec3_sub(measured_pos, prediction);
++				if (m_vec3_len(delta) > 0.08f + dt * 7) {
++					m_sampleTime = 0;
++					m_velocity = {};
++					return;
++				}
++				float alpha = m_vec3_len(delta) < 0.018f ? 0.38f : 0.82f;
++				m_position = m_vec3_add(prediction, m_vec3_mul_scalar(delta, alpha));
++				m_velocity = m_vec3_add(m_vec3_mul_scalar(m_velocity, 0.78f),
++				                        m_vec3_mul_scalar(delta, 0.32f / dt));
++			} else {
++				m_position = measured_pos;
++				m_velocity = {};
++			}
++			m_sampleTime = obs.sample_ns;
++		}
++		xrt_quat rotation;
++		math_quat_rotate(&m_yawOffset, &rel.pose.orientation, &rotation);
++		copy_quat(&rotation, &m_pose.qRotation);
++		float age = (now - m_sampleTime) * 1e-9f;
++		auto pos = m_vec3_add(m_position, m_vec3_mul_scalar(m_velocity, fminf(fmaxf(age, 0), 0.033f)));
++		copy_vec3(&pos, m_pose.vecPosition);
++		xrt_vec3 velocity = age < 0.045f ? m_velocity : xrt_vec3{};
++		copy_vec3(&velocity, m_pose.vecVelocity);
++		m_pose.poseIsValid = true;
++		m_pose.result = vr::TrackingResult_Running_OK;
++	}
++
++	std::atomic<bool> m_hasDetector{false};
++	std::mutex m_poseMutex;
++	struct xrt_device *m_head;
++	bool m_aligned = false;
++	xrt_quat m_yawOffset = {};
++	timepoint_ns m_sampleTime = 0;
++	xrt_vec3 m_position = {};
++	xrt_vec3 m_velocity = {};
++
+ 	const char *m_controller_type = NULL;
+ 
+ 	const char *m_render_model = NULL;
+@@ -1121,7 +1300,7 @@
+ 
+ 	std::string m_input_profile;
+ 
+-	bool m_poseUpdating = true;
++	std::atomic<bool> m_poseUpdating{true};
+ 	std::thread *m_poseUpdateThread = NULL;
+ };
+ 
+@@ -1179,6 +1358,7 @@
+ 	virtual void *GetComponent(const char *pchComponentNameAndVersion);
+ 	virtual void DebugRequest(const char *pchRequest, char *pchResponseBuffer, uint32_t unResponseBufferSize);
+ 	virtual vr::DriverPose_t GetPose();
++	void UpdateProximity();
+ 
+ 	// IVRDisplayComponent
+ 	virtual void GetWindowBounds(int32_t *pnX, int32_t *pnY, uint32_t *pnWidth, uint32_t *pnHeight);
+@@ -1200,6 +1380,10 @@
+ 	vr::TrackedDeviceIndex_t m_trackedDeviceIndex = 0;
+ 	vr::PropertyContainerHandle_t m_ulPropertyContainer = vr::k_ulInvalidPropertyContainer;
+ 
++	vr::VRInputComponentHandle_t m_proximity = vr::k_ulInvalidInputComponentHandle;
++	struct xrt_input *m_headDetect = nullptr;
++	int m_lastWorn = -1;
++
+ 	float m_flSecondsFromVsyncToPhotons = -1;
+ 	float m_flDisplayFrequency = -1;
+ 	float m_flIPD = -1;
+@@ -1207,7 +1391,7 @@
+ 	struct xrt_fov m_fovs[2];
+ 	struct xrt_pose m_view_pose[2];
+ 
+-	bool m_poseUpdating = true;
++	std::atomic<bool> m_poseUpdating{true};
+ 	std::thread *m_poseUpdateThread = NULL;
+ 	virtual void PoseUpdateThreadFunction();
+ 
+@@ -1259,6 +1443,19 @@
+ 	m_ulPropertyContainer = vr::VRProperties()->TrackedDeviceToPropertyContainer(unObjectId);
+ 	//! @todo: proper serial and model number
+ 
++	for (uint32_t i = 0; i < m_xdev->input_count; ++i) {
++		if (m_xdev->inputs[i].name != XRT_INPUT_GENERIC_HEAD_DETECT) {
++			continue;
++		}
++		if (vr::VRDriverInput()->CreateBooleanComponent(m_ulPropertyContainer, "/proximity", &m_proximity) ==
++		    vr::VRInputError_None) {
++			m_headDetect = &m_xdev->inputs[i];
++			m_lastWorn = -1;
++			vr::VRProperties()->SetBoolProperty(m_ulPropertyContainer, vr::Prop_ContainsProximitySensor_Bool, true);
++		}
++		break;
++	}
++
+ 	vr::VRProperties()->SetInt32Property(m_ulPropertyContainer, vr::Prop_DeviceClass_Int32, vr::TrackedDeviceClass_HMD);
+ 	vr::VRProperties()->SetStringProperty(m_ulPropertyContainer, vr::Prop_TrackingSystemName_String, "monado");
+ 	vr::VRProperties()->SetStringProperty(m_ulPropertyContainer, vr::Prop_ManufacturerName_String, "Monado");
+@@ -1296,8 +1493,23 @@
+ }
+ 
+ void
++CDeviceDriver_Monado::UpdateProximity()
++{
++	if (!m_headDetect || m_xdev->update_inputs(m_xdev) != XRT_SUCCESS) {
++		return;
++	}
++
++	const bool worn = m_headDetect->value.boolean;
++	if (m_lastWorn != worn &&
++	    vr::VRDriverInput()->UpdateBooleanComponent(m_proximity, worn, 0) == vr::VRInputError_None) {
++		m_lastWorn = worn;
++	}
++}
++
++void
+ CDeviceDriver_Monado::Deactivate()
+ {
++	m_headDetect = nullptr;
+ 	m_poseUpdating = false;
+ 	m_poseUpdateThread->join();
+ 	ovrd_log("Deactivate\n");
+@@ -1612,11 +1824,11 @@
+ 	u_builder_setup_tracking_origins(m_xhmd, nullptr, left_xdev, right_xdev, nullptr, &offset);
+ 
+ 	if (left_xdev) {
+-		m_left = new CDeviceDriver_Monado_Controller(m_xinst, left_xdev, XRT_HAND_LEFT);
++		m_left = new CDeviceDriver_Monado_Controller(m_xinst, left_xdev, XRT_HAND_LEFT, m_xhmd);
+ 		ovrd_log("Added left Controller: %s\n", left_xdev->str);
+ 	}
+ 	if (right_xdev) {
+-		m_right = new CDeviceDriver_Monado_Controller(m_xinst, right_xdev, XRT_HAND_RIGHT);
++		m_right = new CDeviceDriver_Monado_Controller(m_xinst, right_xdev, XRT_HAND_RIGHT, m_xhmd);
+ 		ovrd_log("Added right Controller: %s\n", right_xdev->str);
+ 	}
+ 
+@@ -1626,6 +1838,11 @@
+ void
+ CServerDriver_Monado::Cleanup()
+ {
++	delete m_left;
++	m_left = nullptr;
++	delete m_right;
++	m_right = nullptr;
++
+ 	if (m_MonadoDeviceDriver != NULL) {
+ 		delete m_MonadoDeviceDriver;
+ 		m_MonadoDeviceDriver = NULL;
+@@ -1635,8 +1852,6 @@
+ 	xrt_system_devices_destroy(&m_xsysd);
+ 	xrt_system_destroy(&m_xsys);
+ 	m_xhmd = NULL;
+-	m_left->m_xdev = NULL;
+-	m_right->m_xdev = NULL;
+ 
+ 	if (m_xinst) {
+ 		xrt_instance_destroy(&m_xinst);
+@@ -1665,7 +1880,8 @@
+ 		return;
+ 	}
+ 
+-	struct xrt_output_value out;
++	struct xrt_output_value out = {};
++	out.type = XRT_OUTPUT_VALUE_TYPE_VIBRATION;
+ 	out.vibration.amplitude = amp;
+ 	if (duration > 0.00001) {
+ 		out.vibration.duration_ns = (time_duration_ns)(duration * 1000.f * 1000.f * 1000.f);
+@@ -1690,6 +1906,9 @@
+ void
+ CServerDriver_Monado::RunFrame()
+ {
++	if (m_MonadoDeviceDriver) {
++		m_MonadoDeviceDriver->UpdateProximity();
++	}
+ 	if (m_left) {
+ 		m_left->RunFrame();
+ 	}
+@@ -1702,6 +1921,14 @@
+ 	while (vr::VRServerDriverHost()->PollNextEvent(&event, sizeof(struct vr::VREvent_t))) {
+ 		switch (event.eventType) {
+ 		case vr::VREvent_Input_HapticVibration: HandleHapticEvent(&event); break;
++		case vr::VREvent_SeatedZeroPoseReset:
++			if (m_left) {
++				m_left->Recenter();
++			}
++			if (m_right) {
++				m_right->Recenter();
++			}
++			break;
+ 		case vr::VREvent_PropertyChanged:
+ 			// ovrd_log("Property changed\n");
+ 			break;
+
+--- a/src/xrt/drivers/psvr2/psvr2.c
++++ b/src/xrt/drivers/psvr2/psvr2.c
+@@ -65,6 +65,10 @@
+ 
+ DEBUG_GET_ONCE_FLOAT_OPTION(psvr2_default_brightness, "PSVR2_DEFAULT_BRIGHTNESS", 1.0f)
+ 
++// These streams only feed the debug views and hex dumps in this driver.
++// On-board SLAM and status reports have their own USB endpoints.
++DEBUG_GET_ONCE_BOOL_OPTION(psvr2_debug_streams, "PSVR2_DEBUG_STREAMS", false)
++
+ DEBUG_GET_ONCE_LOG_OPTION(psvr2_log, "PSVR2_LOG", U_LOGGING_WARN)
+ 
+ static void
+@@ -147,6 +151,19 @@
+ 
+ 	if (at_timestamp_ns <= latest_relation_ts) {
+ 		m_relation_history_get(hmd->slam_relation_history, at_timestamp_ns, out_relation);
++		return;
++	}
++
++	// A lost USB stream must never turn the last gyro sample into a
++	// continuous spin. Keep the last measured pose, drop both velocities
++	// and tell OpenVR tracking is out of range until fresh samples arrive.
++	if (at_timestamp_ns - latest_relation_ts > 100 * U_TIME_1MS_IN_NS ||
++	    at_timestamp_ns - hmd->last_imu_vts_ns > 50 * U_TIME_1MS_IN_NS) {
++		*out_relation = (struct xrt_space_relation){
++		    .pose = latest_relation.pose,
++		    .relation_flags = (enum xrt_space_relation_flags)(XRT_SPACE_RELATION_ORIENTATION_VALID_BIT |
++		                                                      XRT_SPACE_RELATION_POSITION_VALID_BIT),
++		};
+ 		return;
+ 	}
+ 
+@@ -468,7 +485,9 @@
+ 
+ 	os_mutex_lock(&hmd->data_lock);
+ 
+-	const struct xrt_quat old_pose_orientation = hmd->last_slam_pose.orientation;
++	const struct xrt_pose previous = hmd->last_slam_pose;
++	const struct xrt_quat old_pose_orientation = previous.orientation;
++	const timepoint_ns previous_ts = hmd->last_slam_vts_ns;
+ 
+ 	uint32_t last_slam_vts_us = hmd->last_slam_vts_us;
+ 	hmd->last_slam_vts_us = __le32_to_cpu(slam.vts_ts_us);
+@@ -484,6 +503,14 @@
+ 	hmd->last_slam_pose.orientation.y = -__lef32_to_cpu(slam.orient[1]);
+ 	hmd->last_slam_pose.orientation.z = __lef32_to_cpu(slam.orient[3]);
+ 
++	if (!math_vec3_validate(&hmd->last_slam_pose.position) ||
++	    !math_quat_validate_within_1_percent(&hmd->last_slam_pose.orientation)) {
++		hmd->last_slam_pose = previous;
++		os_mutex_unlock(&hmd->data_lock);
++		return;
++	}
++	math_quat_normalize(&hmd->last_slam_pose.orientation);
++
+ 	// Always choose nearest quaternion to last slam pose. This prevents the motion estimation from thinking the
+ 	// device has rotated nearly 360 degrees when the SLAM tracker gives us the 2nd poled quaternion for the
+ 	// orientation, since it does not appear to do any kind of continuity checking itself.
+@@ -499,6 +526,18 @@
+ 	math_quat_rotate(&tmp.orientation, &hmd->last_slam_pose.orientation, &hmd->pose.orientation);
+ 	hmd->pose.position = hmd->last_slam_pose.position;
+ 	math_vec3_accum(&tmp.position, &hmd->pose.position);
++
++	// Relocalization can switch the SLAM origin by metres between
++	// consecutive 60 Hz samples. Keep the last position on that frame,
++	// rebasing subsequent translations. Never extrapolate the jump.
++	if (previous_ts && math_quat_validate_within_1_percent(&previous.orientation)) {
++		struct xrt_vec3 step = m_vec3_sub(hmd->last_slam_pose.position, previous.position);
++		float dt = (float)time_ns_to_s(vts_ns - previous_ts);
++		if (m_vec3_len(step) > 0.04f + 7.0f * MIN(dt, 0.1f)) {
++			hmd->slam_correction_pose.position = m_vec3_sub(tmp.position, step);
++			hmd->pose.position = m_vec3_add(previous.position, tmp.position);
++		}
++	}
+ 	os_mutex_unlock(&hmd->data_lock);
+ 
+ 	PSVR2_TRACE(hmd, "SLAM - %d leftover bytes", (int)sizeof(slam.remainder));
+@@ -538,6 +577,50 @@
+ 	os_mutex_unlock(&hmd->data_lock);
+ }
+ 
++bool
++stella_sense_query(struct xrt_device *xdev, unsigned hand, int64_t now, struct sense_observation *out)
++{
++	if (xdev->name != XRT_DEVICE_PSVR2) {
++		return false;
++	}
++	struct psvr2_hmd *hmd = psvr2_hmd(xdev);
++	os_mutex_lock(&hmd->data_lock);
++	bool tracked = sense_query(&hmd->sense, hand, now, out);
++	os_mutex_unlock(&hmd->data_lock);
++	return tracked;
++}
++
++static void LIBUSB_CALL
++led_xfer_cb(struct libusb_transfer *xfer)
++{
++	if (!psvr2_usb_xfer_continue(xfer, "LED Detector")) {
++		return;
++	}
++	struct psvr2_hmd *hmd = xfer->user_data;
++	int64_t now = os_monotonic_get_ns();
++	os_mutex_lock(&hmd->data_lock);
++	if (xfer->actual_length == SENSE_LD_BYTES && hmd->timestamp_samples >= TIMESTAMP_SAMPLES &&
++	    hmd->last_slam_vts_ns != 0) {
++		// Relate the 32-bit detector timestamp to the latest SLAM sample,
++		// accounting for VTS wrap and discarding the USB backlog at startup.
++		uint32_t stamp;
++		memcpy(&stamp, xfer->buffer + 8, sizeof(stamp));
++		int32_t delta = (int32_t)(__le32_to_cpu(stamp) - hmd->last_slam_vts_us);
++		int64_t exposure = hmd->last_slam_vts_ns + hmd->hw2mono_vts + (int64_t)delta * 1000;
++		if (exposure <= now + 5000000 && exposure > now - 100000000) {
++			sense_process(&hmd->sense, xfer->buffer, xfer->actual_length, exposure);
++		}
++	}
++	int ret = libusb_submit_transfer(xfer);
++	os_mutex_unlock(&hmd->data_lock);
++	if (ret < 0) {
++		os_thread_helper_lock(&hmd->usb_thread);
++		hmd->usb_active_xfers--;
++		os_thread_helper_signal_locked(&hmd->usb_thread);
++		os_thread_helper_unlock(&hmd->usb_thread);
++	}
++}
++
+ static void LIBUSB_CALL
+ dump_xfer_cb(struct libusb_transfer *xfer)
+ {
+@@ -545,9 +628,7 @@
+ 	struct psvr2_hmd *hmd = xfer->user_data;
+ 	const char *name = NULL;
+ 
+-	if (xfer == hmd->led_detector_xfer)
+-		name = "LED Detector";
+-	else if (xfer == hmd->relocalizer_xfer)
++	if (xfer == hmd->relocalizer_xfer)
+ 		name = "RP";
+ 	else if (xfer == hmd->vd_xfer)
+ 		name = "VD";
+@@ -861,11 +942,11 @@
+ 	hmd->usb_active_xfers++;
+ 
+ 	/* Camera data */
+-	hmd->camera_enable = true;
++	hmd->camera_enable = debug_get_bool_option_psvr2_debug_streams();
+ 	hmd->camera_mode = PSVR2_CAMERA_MODE_10;
+-	set_camera_mode(hmd, hmd->camera_mode);
+-
+-	for (int i = 0; i < NUM_CAM_XFERS; i++) {
++	set_camera_mode(hmd, hmd->camera_enable ? hmd->camera_mode : PSVR2_CAMERA_MODE_OFF);
++
++	for (int i = 0; hmd->camera_enable && i < NUM_CAM_XFERS; i++) {
+ 		hmd->camera_xfers[i] = libusb_alloc_transfer(0);
+ 		if (hmd->camera_xfers[i] == NULL) {
+ 			PSVR2_ERROR(hmd, "Could not alloc USB transfer %d for camera data", i);
+@@ -904,23 +985,35 @@
+ 	}
+ 	hmd->usb_active_xfers++;
+ 
+-	/* LD endpoint */
++	// The LED detector works without starting any camera image streams.
++	static_assert(USB_LD_XFER_SIZE == SENSE_LD_BYTES, "LD wire size");
+ 	hmd->led_detector_xfer = libusb_alloc_transfer(0);
+ 	if (hmd->led_detector_xfer == NULL) {
+-		PSVR2_ERROR(hmd, "Could not alloc USB transfer for LED Detector data");
+-		goto out;
++		PSVR2_WARN(hmd, "Could not allocate LED detector transfer");
++		goto gaze;
+ 	}
+ 	uint8_t *led_detector_buf = malloc(USB_LD_XFER_SIZE);
++	if (led_detector_buf == NULL) {
++		libusb_free_transfer(hmd->led_detector_xfer);
++		hmd->led_detector_xfer = NULL;
++		goto gaze;
++	}
+ 	libusb_fill_bulk_transfer(hmd->led_detector_xfer, hmd->dev, LIBUSB_ENDPOINT_IN | PSVR2_LD_ENDPOINT,
+-	                          led_detector_buf, USB_LD_XFER_SIZE, dump_xfer_cb, hmd, 0);
++	                          led_detector_buf, USB_LD_XFER_SIZE, led_xfer_cb, hmd, 0);
+ 	hmd->led_detector_xfer->flags |= LIBUSB_TRANSFER_FREE_BUFFER;
+ 
+ 	res = libusb_submit_transfer(hmd->led_detector_xfer);
+ 	if (res < 0) {
+-		PSVR2_ERROR(hmd, "Could not submit USB transfer for LED Detector data");
+-		goto out;
++		PSVR2_WARN(hmd, "Could not submit LED detector transfer");
++		libusb_free_transfer(hmd->led_detector_xfer);
++		hmd->led_detector_xfer = NULL;
++		goto gaze;
+ 	}
+ 	hmd->usb_active_xfers++;
++
++	if (!debug_get_bool_option_psvr2_debug_streams()) {
++		goto gaze;
++	}
+ 
+ 	/* RP endpoint */
+ 	hmd->relocalizer_xfer = libusb_alloc_transfer(0);
+@@ -958,6 +1051,7 @@
+ 	}
+ 	hmd->usb_active_xfers++;
+ 
++gaze:
+ 	res = psvr2_start_gaze_tracking(hmd);
+ 	if (res < 0) {
+ 		PSVR2_ERROR(hmd, "Could not start gaze tracking");
+
+--- a/src/xrt/drivers/pssense/pssense_driver.c
++++ b/src/xrt/drivers/pssense/pssense_driver.c
+@@ -19,6 +19,7 @@
+ #include "math/m_api.h"
+ 
+ #include "tracking/t_constellation.h"
++#include "../psvr2/sense_tracking.h"
+ #include "tracking/t_imu.h"
+ 
+ #include "constellation/t_constellation_tracker.h"
+@@ -172,6 +173,7 @@
+ 		struct m_clock_windowed_skew_tracker *clock_tracker;
+ 
+ 		timepoint_ns latest_imu_time_ns;
++		timepoint_ns last_input_ns;
+ 
+ 		uint32_t imu_ticks_last;
+ 		uint64_t imu_ticks_total;
+@@ -190,6 +192,8 @@
+ 		struct m_imu_3dof fusion;
+ 		struct xrt_pose pose;
+ 
++		int64_t flash_center_ns;
++		int64_t flash_requested_ns;
+ 		uint32_t received_frames;
+ 		uint32_t last_exposure_sequence_id;
+ 		timepoint_ns last_exposure_local_timestamp_ns;
+@@ -620,6 +624,7 @@
+ 	// Update the clock offset
+ 	pssense_add_clock_offset_sample_locked(pssense, recv_time_ns, pssense->timing.latest_device_time_ns);
+ 
++	pssense->timing.last_input_ns = recv_time_ns;
+ 	pssense->state = input;
+ 	pssense_update_fusion(pssense);
+ 
+@@ -679,7 +684,7 @@
+ 		if (crc != expected_crc) {
+ 			PSSENSE_WARN(pssense, "CRC mismatch; skipping input. Expected %08X but got %08X", expected_crc,
+ 			             crc);
+-			return -EINVAL;
++			return 0; // Skip a bad packet without terminating the reader.
+ 		}
+ 
+ 		return pssense_handle_packet(pssense, recv_time_ns, &data.common);
+@@ -690,6 +695,35 @@
+ 	}
+ 
+ 	return 0;
++}
++
++// Reuse the controller's calibrated clock. The ring pulse repeats every
++// second camera exposure. Updating only on a new acquisition avoids
++// accumulating USB and Bluetooth arrival jitter on each output report.
++void
++stella_sense_flash(struct xrt_device *xdev, int64_t center_ns, int64_t now)
++{
++	struct pssense_device *pssense = from_device(xdev);
++	os_thread_helper_lock(&pssense->controller_thread);
++	pssense->tracking.flash_requested_ns = now;
++	if (center_ns != pssense->tracking.flash_center_ns) {
++		struct pssense_led_settings *s = &pssense->tracking.led_settings;
++		timepoint_ns device_ns;
++		if (center_ns == 0) {
++			s->phase = LED_SYNC_PHASE_LED_ALL_OFF;
++			s->sequence_number++;
++			pssense->tracking.flash_center_ns = 0;
++		} else if (pssense_host_ts_to_device(pssense, center_ns - 1050000, &device_ns)) {
++			s->phase = LED_SYNC_PHASE_PRESCAN;
++			s->sequence_number++;
++			s->period_id = 42; // 2.1 ms in 50 us units
++			s->cycle_position_absolute = __cpu_to_le32((uint32_t)NS_TO_IMU_TICKS(device_ns));
++			s->cycle_length = __cpu_to_le32(100100000); // thirds of a ns
++			memset(s->led_blink, 0xff, sizeof(s->led_blink));
++			pssense->tracking.flash_center_ns = center_ns;
++		}
++	}
++	os_thread_helper_unlock(&pssense->controller_thread);
+ }
+ 
+ static void
+@@ -714,8 +748,13 @@
+ 		pssense->output.send_trigger_feedback = false;
+ 	}
+ 
+-	// Give it some time to settle
+-	if (pssense->tracking.received_frames > 10) {
++	if (pssense->tracking.flash_center_ns &&
++	    now_ns - pssense->tracking.flash_requested_ns > 250000000) {
++		pssense->tracking.flash_center_ns = 0;
++		pssense->tracking.led_settings.phase = LED_SYNC_PHASE_LED_ALL_OFF;
++		pssense->tracking.led_settings.sequence_number++;
++	}
++	if (pssense->tracking.flash_requested_ns || pssense->tracking.received_frames > 10) {
+ 		settings->led_settings = pssense->tracking.led_settings;
+ 
+ #if 0
+@@ -879,10 +918,12 @@
+ 
+ 			if (now >= next_output_ns) {
+ 				os_thread_helper_lock(&pssense->controller_thread);
+-				result = pssense_send_output_report_locked(pssense);
++				int sent = pssense_send_output_report_locked(pssense);
+ 				os_thread_helper_unlock(&pssense->controller_thread);
+ 
+-				next_output_ns = next_output_ns + pcm_haptics_period_ns;
++				// A missed haptic write must not stop input or IMU sampling.
++				next_output_ns = sent < 0 ? now + 500 * U_TIME_1MS_IN_NS
++				                          : MAX(now, next_output_ns) + pcm_haptics_period_ns;
+ 			}
+ 		}
+ 
+@@ -905,6 +946,14 @@
+ 		os_thread_helper_lock(&pssense->controller_thread);
+ 	}
+ 
++	// Do not leave an autonomous pulse train running after the pose
++	// threads stop. The host may already be gone during VM teardown.
++	if (result >= 0 && pssense->tracking.flash_requested_ns) {
++		pssense->tracking.flash_center_ns = 0;
++		pssense->tracking.led_settings.phase = LED_SYNC_PHASE_LED_ALL_OFF;
++		pssense->tracking.led_settings.sequence_number++;
++		pssense_send_output_report_locked(pssense);
++	}
+ 	os_thread_helper_unlock(&pssense->controller_thread);
+ 
+ 	return NULL;
+@@ -916,7 +965,8 @@
+                             struct xrt_space_relation *out_relation)
+ {
+ 	timepoint_ns device_ts;
+-	if (!pssense_host_ts_to_device(pssense, at_timestamp_ns, &device_ts)) {
++	if (at_timestamp_ns - pssense->timing.last_input_ns > 100 * U_TIME_1MS_IN_NS ||
++	    !pssense_host_ts_to_device(pssense, at_timestamp_ns, &device_ts)) {
+ 		(*out_relation) = (struct xrt_space_relation){0};
+ 		return;
+ 	}
+@@ -1024,6 +1074,7 @@
+ {
+ 	struct pssense_calibration_data calibration_data = {0};
+ 
++	unsigned int attempts = 3;
+ 	bool invalid_crc;
+ 	do {
+ 		invalid_crc = false;
+@@ -1072,7 +1123,10 @@
+ 				invalid_crc = true;
+ 			}
+ 		}
+-	} while (invalid_crc);
++	} while (invalid_crc && --attempts);
++	if (invalid_crc) {
++		return false;
++	}
+ 
+ 	parse_pssense_calibration(pssense, &calibration_data, &pssense->calibration);
+ 	pssense->has_calibration = true;
+@@ -1748,6 +1802,11 @@
+ 		pssense_device_destroy(&pssense->base);
+ 		return NULL;
+ 	}
++
++	// Stella exposes one Bluetooth slot per hand. SteamVR requires a
++	// stable, unique serial even when UHID supplies no physical address.
++	snprintf(pssense->base.serial, sizeof(pssense->base.serial), "Stella-PSVR2-Sense-%s",
++	         pssense->hand == XRT_HAND_LEFT ? "L" : "R");
+ 
+ 	pssense->led_model.leds =
+ 	    U_TYPED_ARRAY_CALLOC(struct t_constellation_tracker_led, pssense->led_model.led_count);

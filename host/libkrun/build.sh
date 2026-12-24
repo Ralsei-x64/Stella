@@ -1,51 +1,17 @@
 #!/bin/sh
-# Build libkrun v1.19.6 + steamac patches for the macOS launcher.
+# Build libkrun v2.0.0 + steamac patches for the macOS launcher.
 #
 #   host/libkrun/build.sh        build/refresh work/out/host/{lib,include}
 #   host/libkrun/build.sh clean  drop the source/build tree (next build is from scratch)
 #
-# Inputs (all pinned):
-#   libkrun        tag v1.19.6 (227b2de6), github.com/libkrun/libkrun
-#   patches/       applied in order (git format-patch series, see each header)
-#   virglrenderer  host/virglrenderer/build.sh output in work/out/host (built first if
-#                  missing); Venus over the steamac MoltenVK (host/moltenvk)
-#   Rust           $RUST_TOOLCHAIN via rustup (deps need >= 1.87)
-#   libepoxy       host/libepoxy/build.sh output (built first if missing)
-#   Homebrew       dtc, xz, lld (init cross-link), pkgconf
-#
-# Features: make GPU=1 BLK=1 NET=1 INPUT=1 SND=1. v1.19.6 has no TIMESYNC make flag (the
-# vsock timesync is always built). SND on macOS uses the CoreAudio virtio-snd backend from
-# patch 0014 (no PipeWire); its debug knob STEAMAC_SND_DUMP=/path.wav records the playback
-# guest PCM before speaker mapping (patch 0017 detects and routes output speakers).
-# GPU also has the wmtr context type (patch 0018, capset 30) for a host executor library; it
-# exists only with STEAMAC_WMTR=1 and a loadable STEAMAC_WMTR_LIB, so by default nothing changes.
-# Patch 0019 logs the block id/path and concrete initialization error behind -EINVAL
-# (STEAMAC-15), so inaccessible, locked and malformed disks are distinguishable.
-# Patch 0020 adds a DisplayID timing when the legacy EDID clock cannot hold the
-# requested refresh (e.g. 3840x2160 at 240 Hz); legacy modes retain their base EDID.
-# Patch 0021 adds the required DisplayID 1.3 Display Parameters block while
-# preserving the high-refresh timing bytes and legacy EDID output.
-# Patch 0022 distinguishes local virtio-net socket bind failures from proxy connect
-# failures, retaining endpoint paths and errno (STEAMAC-82: eth0 Binding(ENOSPC)
-# was ambiguous). It does not retry or change activation failure behavior.
-# Patch 0023 exposes a non-realtime guest playback tap for Moonlight, before host
-# volume/mute and physical speaker mapping; unregister waits for pending delivery.
-# Patch 0024 isolates microphone/TCC work from playback and virtio's control queue.
-# Capture START has a 200 ms deadline and returns IO_ERR on device/permission failure;
-# late starts are canceled, STOP never waits for HAL, RELEASE returns queued buffers.
-# test/capture-guest.sh checks repeated capture failure/recovery and surviving playback
-# inside a fresh throwaway VM; unavailable input is an ordinary logged audio error.
-# Patch 0025 bumps imago to 0.2.6 (libkrun/libkrun#980, the open 1.19.8 cherry-picks).
-# imago 0.2.3 shrinks a raw image when a discard or write-zeroes reaches its last
-# byte (libkrun/libkrun#949). steamos.img keeps the backup GPT after home, so this
-# is hardening, not a fix for observed data loss on steamac's layout. It also
-# protects future guest-wide discard and the planned Reclaim Disk Space (#78).
+# Builds the pinned upstream C ABI and applies the patches in order.
+# SteamAC boots its own Linux kernel and initramfs, so it only needs libkrun.
 #
 # Output (work/out/host):
-#   lib/libkrun.1.dylib      install_name @rpath/libkrun.1.dylib, ad-hoc signed
-#   lib/libkrun.dylib        -> libkrun.1.dylib
+#   lib/libkrun.2.dylib      install_name @rpath/libkrun.2.dylib, ad-hoc signed
+#   lib/libkrun.dylib        -> libkrun.2.dylib
 #   lib/pkgconfig/libkrun.pc
-#   include/libkrun.h, include/libkrun_display.h, include/libkrun_input.h
+#   include/libkrun.h, include/libkrun_steamac_gpu.h
 # Binaries using it need an rpath to work/out/host/lib (it also loads
 # @rpath/libvirglrenderer.1.dylib and @rpath/libMoltenVK.dylib from there) and the
 # com.apple.security.hypervisor entitlement. The virtio-gpu unit tests run after the build,
@@ -56,13 +22,17 @@
 set -eu
 
 # Patch 0026 resolves files on shared exFAT volumes that lack volfs inode paths.
+# 0030 adds live EDID refresh changes. 0031 gates Bluetooth microphone capture.
 REPO=https://github.com/libkrun/libkrun.git
-TAG=v1.19.6
-COMMIT=227b2de6ed323fe180e02f871c5f325a90c13cc2
-RUST_TOOLCHAIN=${RUST_TOOLCHAIN:-1.90.0}
-BREW_DEPS="dtc xz lld pkgconf"
+TAG=v2.0.0
+COMMIT=35010041be248e17d662730b1869d249151918e2
+RUTABAGA_VERSION=0.1.90
+RUTABAGA_SHA256=70cb7d48fd9a6b612304826130dfa1d777f4c31a956d42f1a4045d24c7dd172f
+# The ffier C bindings require if-let guards in match arms (Rust 1.95+).
+RUST_TOOLCHAIN=${RUST_TOOLCHAIN:-1.100.1}
+BREW_DEPS="pkgconf"
 export MACOSX_DEPLOYMENT_TARGET=15.0 # rustc and cc build scripts inherit this target
-MAKE_FLAGS="GPU=1 BLK=1 NET=1 INPUT=1 SND=1"
+FEATURES=blk,net,gpu-virglrenderer,input,snd,ffi
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -91,8 +61,7 @@ fi
 
 mkdir -p "$work" "$out/lib/pkgconfig" "$out/include"
 
-# --- source at the pinned tag + patches (target/ and the auto-fetched Debian sysroot
-#     for the init binary survive re-runs)
+# --- source at the pinned tag + patches (target/ survives re-runs)
 if [ ! -d "$src/.git" ]; then
 	git init -q "$src"
 	git -C "$src" remote add origin "$REPO"
@@ -102,7 +71,19 @@ if ! git -C "$src" cat-file -e "$COMMIT^{commit}" 2> /dev/null; then
 fi
 test "$(git -C "$src" rev-parse "$TAG^{commit}")" = "$COMMIT"
 git -C "$src" checkout -q -f --detach "$COMMIT"
-git -C "$src" clean -q -fdx -e /target -e /linux-sysroot
+git -C "$src" clean -q -fdx -e /target
+
+# Upstream uses the registry crate. Patch a checksum-verified local copy for macOS and WMTR.
+archive=$work/rutabaga_gfx-$RUTABAGA_VERSION.crate
+if [ ! -f "$archive" ]; then
+	curl -fL --retry 3 -o "$archive.tmp" "https://static.crates.io/crates/rutabaga_gfx/rutabaga_gfx-$RUTABAGA_VERSION.crate"
+	echo "$RUTABAGA_SHA256  $archive.tmp" | shasum -a 256 -c -
+	mv -f "$archive.tmp" "$archive"
+else
+	echo "$RUTABAGA_SHA256  $archive" | shasum -a 256 -c -
+fi
+mkdir -p "$src/src/rutabaga_gfx"
+tar -xf "$archive" -C "$src/src/rutabaga_gfx" --strip-components=1
 for p in "$here"/patches/*.patch; do
 	echo ">> applying $(basename "$p")"
 	git -C "$src" apply "$p"
@@ -119,40 +100,38 @@ done
 	# which ld and dyld reject for images built against the macOS 27 SDK ("mis-aligned LINKEDIT
 	# string pool"; rust-lang/rust#157750, fixed in LLVM by llvm/llvm-project#203680).
 	export CARGO_PROFILE_RELEASE_STRIP=false
-	# shellcheck disable=SC2086
-	make $MAKE_FLAGS
+	# The offline license inventory also resolves the workspace's binding generators.
+	cargo fetch --locked --target aarch64-apple-darwin
+	cargo build --release --locked -p libkrun --features "$FEATURES"
 	make PREFIX="$out" libkrun.pc
-	# Unit tests of the patched virtio-gpu code (EDID/display resize, blob scanouts).
-	cd src/devices
-	RUSTFLAGS="-L native=$out/lib -C link-args=-Wl,-rpath,$out/lib" \
-		cargo test -q --features gpu --lib -- virtio::gpu
-	# Speaker detection/config consistency, PCM permutations, height routing and downmix.
-	RUSTFLAGS="-L native=$out/lib -C link-args=-Wl,-rpath,$out/lib" \
-		cargo test -q --features snd --test macos_audio
-	# Blocked capture setup must time out; late starts stop, and errors complete promptly.
-	RUSTFLAGS="-L native=$out/lib -C link-args=-Wl,-rpath,$out/lib" \
-		cargo test -q --features snd --test macos_capture
-	# A missing proxy identifies connect (not bind), its endpoint path and errno.
-	RUSTFLAGS="-L native=$out/lib -C link-args=-Wl,-rpath,$out/lib" \
-		cargo test -q --features net --lib -- missing_proxy_reports_connect_operation_and_peer_path
+	# Use the same device features as the launcher for unit and integration tests.
+	export RUSTFLAGS="-L native=$out/lib -C link-args=-Wl,-rpath,$out/lib"
+	cargo test -q --locked -p krun-devices --features "$FEATURES" --lib -- \
+		display::edid virtio::gpu virtio::snd missing_proxy_reports_connect_operation_and_peer_path
+	cargo test -q --locked -p krun-devices --features "$FEATURES" \
+		--test macos_audio --test macos_capture --test macos_capture_silence --test macos_control_watchdog
+	cargo test -q --locked -p libkrun --features "$FEATURES" --lib -- \
+		parked_secondary_observes_pause_before_cpu_on preparing_resume_does_not_unpark_vcpu \
+		macos_pause_returns_the_vmm_result control_retains_the_tap_until_cleared
 	# wmtr context type against a stand-in executor (fence order per ring, the WAITs of each
 	# EXECBUFFER, blob limits and detach/reuse/footprint, host ABI version, executor start and
 	# teardown, command checks).
-	cd ../rutabaga_gfx
-	cargo test -q --lib -- wmtr
+	cargo test -q --locked --manifest-path src/rutabaga_gfx/Cargo.toml --lib -- wmtr virgl_flags_preserve
 )
 
 # --- install (temp file + rename for every output)
-lib=$out/lib/libkrun.1.dylib
-cp "$src/target/release/libkrun.1.19.6.dylib" "$lib.tmp"
-install_name_tool -id @rpath/libkrun.1.dylib "$lib.tmp"
+lib=$out/lib/libkrun.2.dylib
+cp "$src/target/release/libkrun.dylib" "$lib.tmp"
+install_name_tool -id @rpath/libkrun.2.dylib "$lib.tmp"
 codesign --force -s - "$lib.tmp"
 mv -f "$lib.tmp" "$lib"
-ln -sfh libkrun.1.dylib "$out/lib/libkrun.dylib.tmp"
+ln -sfh libkrun.2.dylib "$out/lib/libkrun.dylib.tmp"
 mv -f "$out/lib/libkrun.dylib.tmp" "$out/lib/libkrun.dylib"
 cp "$src/libkrun.pc" "$out/lib/pkgconfig/libkrun.pc.tmp"
 mv -f "$out/lib/pkgconfig/libkrun.pc.tmp" "$out/lib/pkgconfig/libkrun.pc"
-for h in libkrun.h libkrun_display.h libkrun_input.h; do
+# Keep unchanged header timestamps so Swift can reuse its imported C module.
+for h in libkrun.h libkrun_steamac_gpu.h; do
+	[ ! -L "$out/include/$h" ] && cmp -s "$src/include/$h" "$out/include/$h" && continue
 	cp "$src/include/$h" "$out/include/$h.tmp"
 	mv -f "$out/include/$h.tmp" "$out/include/$h"
 done

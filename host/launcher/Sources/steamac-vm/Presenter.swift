@@ -100,6 +100,7 @@ final class VMView: NSView {
     /// Transparent image layer above remoted game layers (DXMT), carrying only the X cursor.
     /// Hidden on the Vulkan path and while the game hides its cursor.
     private let cursorLayer = CALayer()
+    var cursorSize = LauncherSettings.CursorSize.standard
     var onStreamChange: (() -> Void)?
     private var streamLayerPolicies: [CAMetalLayer: Bool] = [:]
     @objc dynamic var streamCaptureActive = false {
@@ -146,7 +147,6 @@ final class VMView: NSView {
     }
     /// The focused game's cursor, forwarded by the progress agent (`cursor`, `cursor-image`,
     /// `cursor-pos`). Position and size are in the focused game's X window pixels.
-    var cursorScaleHeight = LauncherSettings.CursorSize.small.scaleHeight
     private var guestCursorVisible = false
     private var guestCursorPosition: (x: Int, y: Int)?
     private var guestCursorWindow: (width: Int, height: Int)?
@@ -167,7 +167,7 @@ final class VMView: NSView {
                                       image: CGSize(width: glyph.image.width, height: glyph.image.height),
                                       hotspot: CGPoint(x: glyph.xhot, y: glyph.yhot),
                                       shown: CGRect(x: 0, y: 0, width: window.width, height: window.height),
-                                      parent: .zero, flipped: true, scaleHeight: cursorScaleHeight)
+                                      parent: .zero, flipped: true, cursorSize: cursorSize)
         return "tracking=\(cursorTracking) image=\(glyph.image.width)x\(glyph.image.height)"
             + " hotspot=\(glyph.xhot),\(glyph.yhot) window=\(window.width)x\(window.height)"
             + " size-game-px=\(pixels.size) frame-pt=\(cursorLayer.frame)"
@@ -268,6 +268,7 @@ final class VMView: NSView {
         nc.addObserver(self, selector: #selector(windowVisibilityChanged),
                        name: NSWindow.didChangeOcclusionStateNotification, object: window)
         logDisplayConfiguration(reason: "window attached")
+        updateFramePacing()
         // DXMT's game layer bypasses Renderer. Sample its actual policy, not the main
         // scanout layer's policy, so a report can distinguish unsynced presents from
         // a mismatched host mode. This does not drive rendering or change its cadence.
@@ -286,6 +287,8 @@ final class VMView: NSView {
         let work = DispatchWorkItem { [weak self] in
             self?.pendingDisplayChange = nil
             self?.updatePresentationSize()
+            self?.controller?.scheduleGuestResize()
+            self?.updateFramePacing()
             self?.logDisplayConfiguration(reason: reason)
         }
         pendingDisplayChange = work
@@ -296,6 +299,29 @@ final class VMView: NSView {
         guard window?.occlusionState.contains(.visible) == true else { return }
         refreshGameLayers()
         redraw()
+    }
+
+    /// The guest's virtual refresh rate (EDID), for Renderer.minimumFrameDuration.
+    var guestRefreshRate = 0 { didSet { updateFramePacing() } }
+    private var framePacingLogged = false
+
+    /// Recomputed when the window changes screens or a screen's mode changes: whole refreshes
+    /// of this screen per guest frame. A variable-refresh screen reports its fastest refresh, so a
+    /// frame there is shown when it arrives once that minimum has passed.
+    private func updateFramePacing() {
+        guard guestRefreshRate > 0, let screen = window?.screen else { return }
+        let d = Renderer.minimumFrameDuration(guestRefresh: guestRefreshRate,
+                                              refreshInterval: screen.minimumRefreshInterval,
+                                              environment: ProcessInfo.processInfo.environment)
+        guard d != renderer.minimumFrameDuration || !framePacingLogged else { return }
+        framePacingLogged = true
+        renderer.minimumFrameDuration = d
+        let range = String(format: "%.3f/%.3f ms", screen.minimumRefreshInterval * 1000,
+                           screen.maximumRefreshInterval * 1000)
+        log(d > 0
+            ? String(format: "display pacing: guest frames stay on screen at least %.2f ms (guest %d Hz, host refresh %@)",
+                     d * 1000, guestRefreshRate, range)
+            : "display pacing: guest frames shown at the next refresh (guest \(guestRefreshRate) Hz, host refresh \(range))")
     }
 
     /// Mode refresh can be zero on variable-refresh screens: retain the AppKit interval
@@ -392,19 +418,24 @@ final class VMView: NSView {
             .last { !$0.isHidden }
     }
 
-    /// Match Gaming Mode's --cursor-scale-height. Gamescope's getTexture
+    /// Gamescope's GetDesiredSize scales by the output height and clamps to 36...256. getTexture
     /// first shrinks oversized images to that square (integer hotspots); paint then enlarges
     /// smaller images by desired/contentHeight. Apply that rule in game pixels before view mapping.
+    /// The native-size presets instead use the X cursor bitmap and hotspot as reported.
     static func cursorFrame(position: CGPoint, window: CGSize, image: CGSize, hotspot: CGPoint,
-                            shown: CGRect, parent: CGRect, flipped: Bool,
-                            scaleHeight: Int = LauncherSettings.CursorSize.small.scaleHeight) -> CGRect {
-        let desired = min(256, max(36, 36 * floor(window.height / CGFloat(scaleHeight))))
-        let shrink = image.width > desired || image.height > desired
-        let size = shrink ? CGSize(width: desired, height: desired)
+                            shown: CGRect, parent: CGRect, flipped: Bool, cursorSize: LauncherSettings.CursorSize) -> CGRect {
+        var size = image
+        var hot = hotspot
+        let scaleHeight = CGFloat(cursorSize.scaleHeight)
+        if scaleHeight > 0 {
+            let desired = min(256, max(36, 36 * floor(window.height / scaleHeight)))
+            let shrink = image.width > desired || image.height > desired
+            size = shrink ? CGSize(width: desired, height: desired)
                           : CGSize(width: image.width * desired / image.height, height: desired)
-        let hot = shrink
-            ? CGPoint(x: floor(hotspot.x * desired / image.width), y: floor(hotspot.y * desired / image.height))
-            : CGPoint(x: hotspot.x * desired / image.height, y: hotspot.y * desired / image.height)
+            hot = shrink
+                ? CGPoint(x: floor(hotspot.x * desired / image.width), y: floor(hotspot.y * desired / image.height))
+                : CGPoint(x: hotspot.x * desired / image.height, y: hotspot.y * desired / image.height)
+        }
         let sx = shown.width / window.width, sy = shown.height / window.height
         let w = size.width * sx, h = size.height * sy
         let left = shown.minX + (position.x - hot.x) * sx
@@ -436,7 +467,7 @@ final class VMView: NSView {
                                      image: CGSize(width: glyph.image.width, height: glyph.image.height),
                                      hotspot: CGPoint(x: glyph.xhot, y: glyph.yhot), shown: shown,
                                      parent: metalLayer.bounds, flipped: metalLayer.isGeometryFlipped,
-                                     scaleHeight: cursorScaleHeight)
+                                     cursorSize: cursorSize)
         guard cursorLayer.isHidden || cursorLayer.superlayer !== metalLayer
                 || cursorLayer.frame != frame || (cursorLayer.contents as AnyObject?) !== glyph.image else { return }
         let wasHidden = cursorLayer.isHidden

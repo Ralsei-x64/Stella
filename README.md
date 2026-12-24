@@ -7,3 +7,5 @@ Download the [latest Apple Silicon DMG](https://github.com/Ralsei-x64/Stella/rel
 ## How it works
 
 [Explore Stella’s features and how they work](features.md)
+
+[Set up a PlayStation VR2 headset and Sense controllers](features.md#playstation-vr2-and-steam-frame) in the experimental VR settings.

@@ -1,0 +1,16 @@
+From: Stella <stella@localhost>
+Subject: [PATCH] drm/edid: mark the PlayStation VR2 as non-desktop
+
+Make the dedicated virtio-gpu output available for DRM leasing instead of
+extending the SteamOS desktop onto the HMD.
+---
+--- a/drivers/gpu/drm/drm_edid.c
++++ b/drivers/gpu/drm/drm_edid.c
+@@ -265,6 +265,7 @@
+ 
+ 	/* Sony PlayStation VR Headset */
+ 	EDID_QUIRK('S', 'N', 'Y', 0x0704, BIT(EDID_QUIRK_NON_DESKTOP)),
++	EDID_QUIRK('S', 'N', 'Y', 0xc207, BIT(EDID_QUIRK_NON_DESKTOP)),
+ 
+ 	/* Sensics VR Headsets */
+ 	EDID_QUIRK('S', 'E', 'N', 0x1019, BIT(EDID_QUIRK_NON_DESKTOP)),

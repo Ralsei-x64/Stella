@@ -37,11 +37,33 @@ final class TestHIDDevice: NSObject {
     let service: io_service_t
     let id: UInt64
     var live = true
-    var isOpen = false
-    var scheduled = false
+    private var opened = false
+    var isOpen: Bool {
+        get { client?.isOpen ?? opened }
+        set { opened = newValue }
+    }
+    private var watching = false
+    var scheduled: Bool {
+        get { client?.scheduled ?? watching }
+        set { watching = newValue }
+    }
+    // A dispatch client is a distinct handle for the same service; operations still target
+    // the same physical fixture. Only the production client and IOKit retain the new handle.
+    private weak var client: TestHIDDevice?
+    private var discovered: TestHIDDevice?
+    var physical: TestHIDDevice { discovered ?? self }
+    var dispatchQueue: DispatchQueue?
+    var cancelHandler: (() -> Void)?
+    var cancelling = false
     var openResult = kIOReturnSuccess
     var openCalls = 0
     var closeCalls = 0
+    /// Every IOHIDDeviceOpen's options, in order; `seizeResult` is what an exclusive open returns.
+    var openOptionLog: [IOOptionBits] = []
+    var seizeResult = kIOReturnSuccess
+    var failSharedOpens = 0
+    var onOperation: ((String) -> Void)?
+    var lastOpenOptions: IOOptionBits { openOptionLog.last ?? 0 }
     var usagePage: UInt32 = 1
     var usages: Set<UInt32> = [5]
     var gameControllerSupported = false
@@ -60,10 +82,14 @@ final class TestHIDDevice: NSObject {
     var inputBuffer: UnsafeMutablePointer<UInt8>?
     var inputCapacity = 0
 
-    init(id: UInt64, bluetooth: Bool = false, valve: Bool = false, puckSlot: Int? = nil, product: Int? = nil) {
+    init(id: UInt64, bluetooth: Bool = false, valve: Bool = false, puckSlot: Int? = nil, product: Int? = nil,
+         aliasOf original: TestHIDDevice? = nil) {
         self.id = id
-        service = nextService
-        nextService += 1
+        if let original { service = original.service }
+        else {
+            service = nextService
+            nextService += 1
+        }
         let valveProduct = product ?? (puckSlot == nil ? 0x1303 : 0x1304)
         properties = [kIOHIDVendorIDKey: valve ? 0x28de : 0x054c,
                       kIOHIDProductIDKey: valve ? valveProduct : 0x0ce6,
@@ -74,11 +100,26 @@ final class TestHIDDevice: NSObject {
                       kIOHIDMaxFeatureReportSizeKey: 64]
         if let puckSlot { properties["bInterfaceNumber"] = puckSlot }
         super.init()
-        services[service] = self
+        if original == nil { services[service] = self }
+    }
+
+    private init(discovered: TestHIDDevice) {
+        self.discovered = discovered
+        service = discovered.service
+        id = discovered.id
+        properties = discovered.properties
+        elements = discovered.elements
+    }
+
+    func makeClient() -> TestHIDDevice {
+        let handle = TestHIDDevice(discovered: self)
+        client = handle
+        return handle
     }
 
     func emit(_ report: [UInt8]) {
-        guard live && isOpen && scheduled else { return }
+        if let client { client.emit(report); return }
+        guard physical.live && isOpen && scheduled else { return }
         guard let inputBuffer, report.count <= inputCapacity else { return }
         for (i, byte) in report.enumerated() { inputBuffer[i] = byte }
         inputCallback?(inputContext, kIOReturnSuccess, nil, kIOHIDReportTypeInput,
@@ -87,11 +128,29 @@ final class TestHIDDevice: NSObject {
 
     func emitRemoval() {
         live = false
-        if scheduled { removalCallback?(removalContext, kIOReturnSuccess, nil) }
+        services[service]?.live = false
+        let watched = client ?? self
+        if watched.scheduled { watched.removalCallback?(watched.removalContext, kIOReturnSuccess, nil) }
         if let manager, manager.isOpen && manager.scheduled {
             manager.removalCallback?(manager.removalContext, kIOReturnSuccess, nil, self)
         }
     }
+
+    #if HAS_HID_CANCEL_DRAIN
+    /// Snapshot a delivery already dequeued by the plugin. Unregistering cannot recall it,
+    /// and the plugin still writes to the registered address before invoking the callback.
+    func dequeuedCallbacks() -> (input: ([UInt8]) -> Void, removal: () -> Void) {
+        let handle = client ?? self
+        let input = handle.inputCallback!, context = handle.inputContext
+        let removal = handle.removalCallback!, removalContext = handle.removalContext
+        let buffer = handle.inputBuffer!, capacity = handle.inputCapacity
+        return ({ report in
+            precondition(!report.isEmpty && report.count <= capacity)
+            for (i, byte) in report.enumerated() { buffer[i] = byte }
+            input(context, kIOReturnSuccess, nil, kIOHIDReportTypeInput, UInt32(report[0]), buffer, report.count)
+        }, { removal(removalContext, kIOReturnSuccess, nil) })
+    }
+    #endif
 }
 final class TestHIDManager {
     let independent: Bool
@@ -154,18 +213,60 @@ func IOHIDManagerClose(_ manager: IOHIDManager, _ options: IOOptionBits) -> IORe
 }
 func IOHIDRequestAccess(_ type: IOHIDRequestType) -> Bool { permissionRequests += 1; return false }
 func IOHIDCheckAccess(_ type: IOHIDRequestType) -> IOHIDAccessType { kIOHIDAccessTypeDenied }
+let IOHIDDeviceCreate: (CFAllocator?, io_service_t) -> IOHIDDevice? = { _, service in
+    guard let physical = services[service], physical.live else { return nil }
+    return physical.makeClient()
+}
 func IOHIDDeviceOpen(_ device: IOHIDDevice, _ options: IOOptionBits) -> IOReturn {
-    device.openCalls += 1
-    guard device.live else { return kIOReturnNoDevice }
-    guard device.openResult == kIOReturnSuccess else { return device.openResult }
+    let physical = device.physical
+    physical.onOperation?("open")
+    physical.openCalls += 1
+    physical.openOptionLog.append(options)
+    guard physical.live else { return kIOReturnNoDevice }
+    guard physical.openResult == kIOReturnSuccess else { return physical.openResult }
+    if options == IOOptionBits(kIOHIDOptionsTypeSeizeDevice), physical.seizeResult != kIOReturnSuccess {
+        return physical.seizeResult
+    }
+    if options == IOOptionBits(kIOHIDOptionsTypeNone), physical.failSharedOpens > 0 {
+        physical.failSharedOpens -= 1
+        return kIOReturnBusy
+    }
     device.isOpen = true
     return kIOReturnSuccess
 }
 @discardableResult
 func IOHIDDeviceClose(_ device: IOHIDDevice, _ options: IOOptionBits) -> IOReturn {
-    device.closeCalls += 1
+    let physical = device.physical
+    physical.onOperation?("close")
+    physical.closeCalls += 1
     device.isOpen = false
+    // The dispatch client's source and callback survive close/open. For saved revisions with
+    // run-loop clients, also exercise their ability to restore a dropped schedule on reopen.
+    if device.dispatchQueue == nil {
+        device.scheduled = false
+        device.inputCallback = nil
+    }
     return kIOReturnSuccess
+}
+func IOHIDDeviceSetDispatchQueue(_ device: IOHIDDevice, _ queue: DispatchQueue) {
+    precondition(device.dispatchQueue == nil)
+    device.dispatchQueue = queue
+}
+func IOHIDDeviceSetCancelHandler(_ device: IOHIDDevice, _ handler: @escaping () -> Void) {
+    device.cancelHandler = handler
+}
+func IOHIDDeviceActivate(_ device: IOHIDDevice) {
+    precondition(device.dispatchQueue != nil && !device.cancelling)
+    device.scheduled = true
+}
+func IOHIDDeviceCancel(_ device: IOHIDDevice) {
+    precondition(device.scheduled && !device.cancelling)
+    device.cancelling = true
+    device.scheduled = false
+    device.dispatchQueue!.async {
+        device.cancelHandler!()
+        device.cancelHandler = nil
+    }
 }
 func IOHIDDeviceScheduleWithRunLoop(_ device: IOHIDDevice, _ runLoop: CFRunLoop?, _ mode: CFString?) { device.scheduled = true }
 func IOHIDDeviceUnscheduleFromRunLoop(_ device: IOHIDDevice, _ runLoop: CFRunLoop?, _ mode: CFString?) { device.scheduled = false }
@@ -198,8 +299,10 @@ func IOHIDDeviceRegisterInputReportCallback(_ device: IOHIDDevice, _ report: Uns
 }
 func IOHIDDeviceGetReport(_ device: IOHIDDevice, _ type: IOHIDReportType, _ id: CFIndex,
                          _ report: UnsafeMutablePointer<UInt8>, _ size: UnsafeMutablePointer<CFIndex>) -> IOReturn {
-    device.getRequests.append((type, id, size.pointee))
-    guard device.live && device.isOpen else { return kIOReturnNotOpen }
+    let physical = device.physical
+    physical.onOperation?("get")
+    physical.getRequests.append((type, id, size.pointee))
+    guard physical.live && device.isOpen else { return kIOReturnNotOpen }
     let valveBLE = (device.properties[kIOHIDVendorIDKey] as? Int) == 0x28de
         && (device.properties[kIOHIDTransportKey] as? String) == kIOHIDTransportBluetoothLowEnergyValue
     if !valveBLE && type == kIOHIDReportTypeFeature && id == 32 && size.pointee != 64 { return kIOReturnTimeout }
@@ -211,8 +314,10 @@ func IOHIDDeviceGetReport(_ device: IOHIDDevice, _ type: IOHIDReportType, _ id: 
 }
 func IOHIDDeviceSetReport(_ device: IOHIDDevice, _ type: IOHIDReportType, _ id: CFIndex,
                          _ report: UnsafePointer<UInt8>, _ size: CFIndex) -> IOReturn {
-    device.setRequests.append((type, id, Array(UnsafeBufferPointer(start: report, count: size))))
-    return device.live && device.isOpen ? kIOReturnSuccess : kIOReturnNotOpen
+    let physical = device.physical
+    physical.onOperation?("set")
+    physical.setRequests.append((type, id, Array(UnsafeBufferPointer(start: report, count: size))))
+    return physical.live && device.isOpen ? kIOReturnSuccess : kIOReturnNotOpen
 }
 
 extension HIDPassthrough {
@@ -237,6 +342,43 @@ extension HIDPassthrough {
             return bytes
         }
 
+        #if HAS_SENSE
+        do {
+            let vr = HIDPassthrough(matchSense: true)
+            vr.matchGenericControllers = true
+            precondition(vr.start())
+            let ordinary = HIDPassthrough()
+            ordinary.matchGenericControllers = true
+            precondition(ordinary.start())
+            let left = TestHIDDevice(id: 201, bluetooth: true)
+            let right = TestHIDDevice(id: 202, bluetooth: true)
+            let cable = TestHIDDevice(id: 203)
+            left.properties[kIOHIDProductIDKey] = 0x0e45
+            left.properties[kIOHIDMaxInputReportSizeKey] = 64
+            right.properties[kIOHIDProductIDKey] = 0x0e46
+            cable.properties[kIOHIDProductIDKey] = 0x0e46
+            ordinary.manager!.emitMatch(left)
+            check(!left.isOpen, "Sense is excluded from ordinary HID discovery")
+            vr.manager!.emitMatch(cable)
+            vr.manager!.emitMatch(right)
+            vr.manager!.emitMatch(left)
+            check(vr.devices.count == 2 && !cable.isOpen, "Sense only matches Bluetooth")
+            let l = vr.sense(0)!, r = vr.sense(1)!
+            check(l.ref.physical === left && r.ref.physical === right && !l.generic && !r.generic, "hand identity is independent of connection order")
+            check(l.identity.bus == busBluetooth && l.identity.product == 0x0e45 && r.identity.product == 0x0e46,
+                  "both guest identities retain Bluetooth and Sony product IDs")
+            let owner = NSObject()
+            var report = [UInt8]()
+            vr.activate(l, owner: owner) { report = Array($0) }
+            let input = [UInt8](repeating: 0x31, count: 78)
+            left.emit(input)
+            check(report == input, "full extended Sense input survives a short advertised report size")
+            check(get(vr, r, .feature, 5)?.first == 5 && left.getRequests.isEmpty, "guest feature requests target the correct hand")
+            left.emitRemoval()
+            check(vr.sense(0) == nil && vr.sense(1) === r, "one Sense controller stays live when the other disconnects")
+        }
+        #endif
+
         let hid = HIDPassthrough()
         hid.matchSteamControllers = true
         precondition(hid.start())
@@ -257,7 +399,7 @@ extension HIDPassthrough {
 
         let bluetooth = TestHIDDevice(id: 11, bluetooth: true)
         hid.manager!.emitMatch(bluetooth)
-        check(hid.devices.count == 1 && hid.devices.first?.ref === bluetooth, "USB to Bluetooth reconnect selects the live controller")
+        check(hid.devices.count == 1 && hid.devices.first?.ref.physical === bluetooth, "USB to Bluetooth reconnect selects the live controller")
         let reconnected = hid.devices[0]
         let pairing = get(hid, reconnected, .feature, 9)
         check(pairing?.first == 9, "pairing request uses the reconnected device, not the dead USB ref")
@@ -274,9 +416,9 @@ extension HIDPassthrough {
         rematched.manager!.emitMatch(original)
         rematched.manager!.emitMatch(alias)
         rematched.manager!.emitMatch(alias)
-        check(rematched.devices.count == 1 && rematched.devices.first?.ref === original,
+        check(rematched.devices.count == 1 && rematched.devices.first?.ref.physical === original,
               "re-matching still de-duplicates registry identity and keeps the open ref")
-        check(original.removalCallback != nil && alias.removalCallback == nil,
+        check(rematched.devices.first?.ref.removalCallback != nil && alias.removalCallback == nil,
               "re-matching retains the original device's removal notification")
         alias.live = false
         original.emitRemoval()
@@ -454,14 +596,24 @@ extension HIDPassthrough {
         }
         check(owned.closeCalls == 1 && !owned.isOpen && !owned.scheduled,
               "released Device closes and unschedules its own I/O")
+        #if HAS_HID_CANCEL_DRAIN
+        let abandoned = TestHIDDevice(id: 34)
+        autoreleasepool {
+            let lifecycle = HIDPassthrough()
+            precondition(lifecycle.start())
+            lifecycle.manager!.emitMatch(abandoned)
+        }
+        check(abandoned.closeCalls == 1 && !abandoned.isOpen && !abandoned.scheduled,
+              "teardown closes an active route without waiting for physical removal")
+        #endif
         #endif
 
         #if HAS_GENERIC_HID
         let genericHID = HIDPassthrough()
         genericHID.matchGenericControllers = true
         precondition(genericHID.start())
-        func generic(_ id: UInt64, usage: UInt32 = 5) -> TestHIDDevice {
-            let device = TestHIDDevice(id: id)
+        func generic(_ id: UInt64, usage: UInt32 = 5, bluetooth: Bool = false) -> TestHIDDevice {
+            let device = TestHIDDevice(id: id, bluetooth: bluetooth)
             device.properties[kIOHIDVendorIDKey] = 0x1234
             device.properties[kIOHIDProductIDKey] = 0x5678
             device.usages = [usage]
@@ -529,7 +681,7 @@ extension HIDPassthrough {
               "non-gamepad/joystick usage is excluded before open")
         let numbered = generic(42, usage: 4)
         genericHID.manager!.emitMatch(numbered)
-        check(genericHID.devices.first?.ref === numbered && genericHID.devices.first?.generic == true,
+        check(genericHID.devices.first?.ref.physical === numbered && genericHID.devices.first?.generic == true,
               "unsupported generic joystick takes the raw HID path")
 
         func set(_ device: Device, _ type: ReportType, _ bytes: [UInt8]) {
@@ -552,22 +704,102 @@ extension HIDPassthrough {
         unnumbered.properties[kIOHIDReportDescriptorKey] = Data([0x05, 0x01, 0x09, 0x05, 0xa1, 0x01,
                                                                0x75, 0x08, 0x95, 0x40, 0x81, 0x02, 0xc0])
         genericHID.manager!.emitMatch(unnumbered)
-        check(genericHID.devices.last?.ref === unnumbered, "unsupported generic gamepad takes the raw HID path")
-        if let device = genericHID.devices.last, device.ref === unnumbered {
+        check(genericHID.devices.last?.ref.physical === unnumbered, "unsupported generic gamepad takes the raw HID path")
+        if let device = genericHID.devices.last, device.ref.physical === unnumbered {
             set(device, .output, [0x81, 0x55])
             check(unnumbered.setRequests.last?.1 == 0 && unnumbered.setRequests.last?.2 == [0x81, 0x55],
                   "unnumbered output uses report ID zero without stripping payload")
         }
         #if HAS_GAMECONTROLLER_OWNERSHIP
+        #if HAS_HID_CANCEL_DRAIN
+        let joyHID = HIDPassthrough()
+        joyHID.matchGenericControllers = true
+        precondition(joyHID.start())
+        let left = generic(110, bluetooth: true), right = generic(111, bluetooth: true)
+        for (device, product, side) in [(left, 0x2006, "L"), (right, 0x2007, "R")] {
+            device.properties[kIOHIDVendorIDKey] = 0x057e
+            device.properties[kIOHIDProductIDKey] = product
+            device.properties[kIOHIDProductKey] = "Joy-Con (\(side))"
+            device.gameControllerSupported = true
+            joyHID.manager!.emitMatch(device)
+        }
+        check(joyHID.devices.isEmpty && left.openCalls == 0 && right.openCalls == 0,
+              "unpublished Joy-Cons wait unopened for the GameController routing grace period")
+        #endif
         // Exercise the real production timer, not an artificial supportsHIDDevice override.
         RunLoop.main.run(until: Date(timeIntervalSinceNow: GenericHIDRouting.publicationGrace + 0.1))
-        check(genericHID.devices.contains { $0.ref === supported } && supported.openCalls == 1,
+        #if HAS_HID_CANCEL_DRAIN
+        if var previous = joyHID.devices.first(where: { $0.registryID == left.id }),
+           let rightRoute = joyHID.devices.first(where: { $0.registryID == right.id }) {
+            weak var draining = previous
+            weak var drainingRef = previous.ref
+            let late = left.dequeuedCallbacks()
+            var oldInputs = 0, rightInputs = 0
+            joyHID.activate(previous, owner: owner) { _ in oldInputs += 1 }
+            joyHID.activate(rightRoute, owner: owner) { _ in rightInputs += 1 }
+            left.emit([1, 0])
+
+            let joyGC = GCController(vendorName: "Joy-Con (L)")
+            GCController.published.append(joyGC)
+            joyHID.gameControllersChanged()
+            right.emit([1, 0])
+            check(left.closeCalls == 1 && !left.isOpen && joyHID.devices.count == 1
+                  && joyHID.devices.first === rightRoute && rightInputs == 1,
+                  "publishing one Joy-Con closes its old I/O immediately, even while the old route is retained")
+
+            GCController.published.removeAll { $0 === joyGC }
+            joyHID.gameControllersChanged()
+            if let next = joyHID.devices.first(where: { $0.registryID == left.id }) {
+                var oldGetError: IOReturn?, oldSetResult: IOReturn?
+                joyHID.getReport(previous, type: .feature, id: 1) {
+                    if case .failure(let error) = $0 { oldGetError = error.code }
+                }
+                joyHID.setReport(previous, type: .output, data: [1, 0]) { oldSetResult = $0 }
+                previous = next  // only IOKit's drain may keep the old route and buffer alive now
+                var received: [UInt8] = []
+                joyHID.activate(next, owner: owner) { received = Array($0) }
+                left.emit([1, 0xa5])
+                check(draining != nil && drainingRef != nil && drainingRef !== next.ref,
+                      "the old client and its buffer stay alive through cancellation as the next route uses a fresh client")
+                late.input([1, 0xde])
+                late.removal()
+                check(oldInputs == 1 && received == [1, 0xa5] && joyHID.devices.contains { $0 === next }
+                      && next.inputBuffer[1] == 0xa5,
+                      "dequeued input and removal from the old Joy-Con route neither overwrite nor detach the new route")
+
+                let deadline = Date(timeIntervalSinceNow: 1)
+                while (draining != nil || drainingRef != nil || oldGetError == nil || oldSetResult == nil) && Date() < deadline {
+                    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.001))
+                }
+                check(draining == nil && drainingRef == nil, "the cancelled route and its private client are released")
+                check(oldGetError == kIOReturnNotOpen && oldSetResult == kIOReturnNotOpen
+                      && left.getRequests.isEmpty && left.setRequests.isEmpty,
+                      "stale guest requests are rejected without reaching the reopened Joy-Con")
+            } else {
+                check(false, "Joy-Con returns to raw HID after its GC publication disappears")
+            }
+
+            // The manager's replacement discovery ref must also forget a GC-owned candidate.
+            joyHID.matchSteamControllers = true
+            let rightAlias = TestHIDDevice(id: right.id, aliasOf: right)
+            joyHID.manager!.emitMatch(rightAlias)
+            GCController.published.append(GCController(vendorName: "Joy-Con (R)"))
+            joyHID.gameControllersChanged()
+            rightAlias.emitRemoval()
+            check(joyHID.genericDevices[right.id] == nil && right.closeCalls == 1,
+                  "a rematched manager removal forgets the unopened Joy-Con candidate")
+            GCController.published.removeLast()
+        } else {
+            check(false, "both Joy-Cons are offered to raw HID after the grace period")
+        }
+        #endif
+        check(genericHID.devices.contains { $0.ref.physical === supported } && supported.openCalls == 1,
               "advertised support with no matching published controller accepts HID after real grace timer")
-        check(early.openCalls == 0 && !genericHID.devices.contains { $0.ref === early },
+        check(early.openCalls == 0 && !genericHID.devices.contains { $0.ref.physical === early },
               "controller published during grace remains excluded after timer expiry")
         check(removedPending.openCalls == 0, "removed pending device is not opened at grace expiry")
         var lateInputs = 0
-        if let device = genericHID.devices.first(where: { $0.ref === supported }) {
+        if let device = genericHID.devices.first(where: { $0.ref.physical === supported }) {
             genericHID.activate(device, owner: owner) { _ in lateInputs += 1 }
         }
         supported.emit([1, 0])
@@ -576,12 +808,12 @@ extension HIDPassthrough {
         GCController.published.append(lateController)
         genericHID.gameControllersChanged()
         supported.emit([1, 0])
-        check(!genericHID.devices.contains { $0.ref === supported } && !supported.isOpen
+        check(!genericHID.devices.contains { $0.ref.physical === supported } && !supported.isOpen
               && !supported.scheduled && lateInputs == 1,
               "late matching GC publication releases generic HID and stops duplicate input")
         GCController.published.removeAll { $0 === lateController }
         genericHID.gameControllersChanged()
-        check(genericHID.devices.contains { $0.ref === supported } && supported.openCalls == 2,
+        check(genericHID.devices.contains { $0.ref.physical === supported } && supported.openCalls == 2,
               "GC disappearance re-offers the retained HID without a fresh match")
         GCController.published.append(lateController)
         genericHID.gameControllersChanged()
@@ -602,7 +834,7 @@ extension HIDPassthrough {
         unpublished.gameControllerSupported = true
         emptyGCHID.manager!.emitMatch(unpublished)
         RunLoop.main.run(until: Date(timeIntervalSinceNow: GenericHIDRouting.publicationGrace + 0.1))
-        check(GCController.controllers().isEmpty && emptyGCHID.devices.first?.ref === unpublished
+        check(GCController.controllers().isEmpty && emptyGCHID.devices.first?.ref.physical === unpublished
               && unpublished.openCalls == 1,
               "supportsHIDDevice=true with zero published controllers accepts HID after grace")
         GCController.published = publishedBeforeEmptyTest
@@ -704,12 +936,150 @@ extension HIDPassthrough {
               "stand-in ownership requires physical USB 1302, never BLE or Puck's guest identity")
         check(SteamControllerRouting.selfCheck().isEmpty, "scoped stand-in suppression and stable player handoff")
         #endif
+        #if HAS_STANDIN_WAKE
+        let wakePad = GameController.GCController.withExtendedGamepad().extendedGamepad!
+        var wakes = 0
+        StandInWake.observe(wakePad) { wakes += 1 }
+        wakePad.buttonA.pressedChangedHandler?(wakePad.buttonA, 0, false)
+        check(wakes == 0 && wakePad.leftTrigger.pressedChangedHandler == nil
+              && wakePad.dpad.up.pressedChangedHandler == nil,
+              "suppressed stand-in releases, triggers and D-pad do not wake the guest")
+        wakePad.buttonA.pressedChangedHandler?(wakePad.buttonA, 1, true)
+        check(wakes == 1, "a suppressed stand-in (Puck or USB) can wake a sleeping guest via GameController")
+        StandInWake.observe(wakePad, onPress: nil)
+        check(wakePad.buttonA.pressedChangedHandler == nil, "discard wake handler when no longer suspended")
+        #endif
         #if HAS_HID_DIAGNOSTICS
         diagnosticInventory = [usbWired]
         let usbInventory = hid.diagnosticLines().joined(separator: "\n")
         check(usbInventory.contains("28de:1302") && usbInventory.contains("passed through")
               && usbWired.supportQueries == 0, "USB 1302 diagnostics use the known Valve path, not generic GC ownership")
         diagnosticInventory = []
+        #endif
+        #if HAS_SEIZE
+        // Exclusive only while a USB Steam Controller (cable or Puck slot) is passed through and the VM runs.
+        let seize = IOOptionBits(kIOHIDOptionsTypeSeizeDevice), shared = IOOptionBits(kIOHIDOptionsTypeNone)
+        func settle() { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02)) }
+        let seizeHID = HIDPassthrough()
+        seizeHID.matchSteamControllers = true
+        precondition(seizeHID.start())
+        let seizeOwner = NSObject(), otherOwner = NSObject()
+        var seizedInputs = 0
+        let seizeUSB = TestHIDDevice(id: 70, valve: true, product: 0x1302)
+        let seizeBLE = TestHIDDevice(id: 71, bluetooth: true, valve: true, product: 0x1303)
+        let seizePuck = TestHIDDevice(id: 72, valve: true, puckSlot: 2)
+        let seizeDualSense = TestHIDDevice(id: 73)
+        for device in [seizeUSB, seizeBLE, seizePuck, seizeDualSense] { seizeHID.manager!.emitMatch(device) }
+        let seizeDevices = seizeHID.devices
+        check(seizeDevices.count == 4 && [seizeUSB, seizeBLE, seizePuck, seizeDualSense].allSatisfy { $0.openOptionLog == [shared] },
+              "devices are opened shared until they are passed through")
+        seizeHID.activate(seizeDevices[0], owner: seizeOwner) { _ in seizedInputs += 1 }
+        seizeHID.activate(seizeDevices[1], owner: seizeOwner) { _ in seizedInputs += 1 }
+        seizeHID.activate(seizeDevices[2], owner: seizeOwner) { _ in seizedInputs += 1 }
+        seizeHID.activate(seizeDevices[3], owner: seizeOwner) { _ in seizedInputs += 1 }
+        check(seizeUSB.openOptionLog == [shared], "activation reopens only after the current turn")
+        settle()
+        check(seizeUSB.lastOpenOptions == seize && seizePuck.lastOpenOptions == seize,
+              "passed-through USB Steam Controllers and Puck slots are opened with SeizeDevice")
+        check(seizeBLE.openOptionLog == [shared] && seizeDualSense.openOptionLog == [shared],
+              "BLE Steam Controllers and DualSenses stay shared")
+        seizeUSB.emit([0x42, 1])
+        check(seizedInputs == 1, "input still reaches the guest after the exclusive reopen")
+        seizeHID.vmPaused = true
+        check(seizeUSB.lastOpenOptions == shared && seizePuck.lastOpenOptions == shared,
+              "a paused VM releases the exclusive open at once")
+        seizePuck.emit([0x42, 1])
+        check(seizedInputs == 2, "reports keep arriving after the shared reopen")
+        seizeHID.vmPaused = false
+        check(seizeUSB.lastOpenOptions == seize && seizePuck.lastOpenOptions == seize, "a running VM seizes again")
+        let reopens = seizeUSB.openCalls
+        seizeHID.deactivate(seizeDevices[0], owner: otherOwner)
+        settle()
+        check(seizeUSB.openCalls == reopens && seizeUSB.lastOpenOptions == seize,
+              "deactivation by a slot that no longer owns the device changes nothing")
+        seizeHID.deactivate(seizeDevices[0], owner: seizeOwner)
+        seizeHID.activate(seizeDevices[0], owner: otherOwner) { _ in seizedInputs += 1 }
+        settle()
+        check(seizeUSB.openCalls == reopens && seizeUSB.lastOpenOptions == seize,
+              "a device moving between players is not reopened in between")
+        seizeHID.deactivate(seizeDevices[0], owner: otherOwner)
+        settle()
+        check(seizeUSB.lastOpenOptions == shared, "a released Steam Controller goes back to the shared open")
+        let refused = TestHIDDevice(id: 74, valve: true, product: 0x1302)
+        refused.properties[kIOHIDPrimaryUsagePageKey] = 1
+        refused.properties[kIOHIDPrimaryUsageKey] = 6
+        refused.seizeResult = kIOReturnNotPrivileged
+        seizeHID.manager!.emitMatch(refused)
+        let refusedDevice = seizeHID.devices.last!
+        seizeHID.activate(refusedDevice, owner: seizeOwner) { _ in seizedInputs += 1 }
+        settle()
+        check(refused.openOptionLog == [shared, seize, shared] && refused.isOpen,
+              "a refused exclusive open falls back to a shared open")
+        refused.emit([0x42, 1])
+        check(seizedInputs == 3, "a controller that could not be seized still passes through")
+        seizeHID.vmPaused = true
+        seizeHID.vmPaused = false
+        settle()
+        check(refused.openOptionLog == [shared, seize, shared], "a refused seize is not retried on every pause")
+        check(seizeHID.diagnosticLines().joined(separator: "\n").contains("exclusive"),
+              "diagnostics show the exclusive open")
+        #if HAS_SEIZE_REVIEW
+        let state = seizeHID.diagnosticLines()
+        check(state.contains { $0.hasPrefix("HID 28de:1304 ") && $0.contains("exclusive, Puck slot=2") }
+              && state.contains { $0.hasPrefix("HID 28de:1302 ") && $0.contains("registry=74, forwarding, shared") },
+              "pad state displays physical Puck ID and the actual per-device open mode")
+        check(loggedLines.contains { $0.hasPrefix("hid passthrough: 28de:1304 ")
+                                     && $0.contains("opened exclusively (passing through; Puck slot 2)") }
+              && loggedLines.contains { $0.hasPrefix("hid passthrough: 28de:1302 ")
+                                        && $0.contains("opened shared (VM paused)") }
+              && loggedLines.contains { $0.hasPrefix("hid passthrough: 28de:1302 ")
+                                        && $0.contains("cannot be opened exclusively (IOReturn 0xe00002c1, primary=1/6)") },
+              "transitions log physical identity, reason, and raw IOReturn and primary usage on refusal")
+
+        seizeHID.activate(seizeDevices[0], owner: seizeOwner) { _ in seizedInputs += 1 }
+        settle()
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var operations: [String] = []
+        seizeUSB.onOperation = { operation in
+            lock.lock()
+            operations.append(operation)
+            lock.unlock()
+            if operation == "get" {
+                entered.signal()
+                _ = release.wait(timeout: .now() + 2)
+            }
+        }
+        var getPassed = false, setPassed = false
+        seizeHID.getReport(seizeDevices[0], type: .feature, id: 1) {
+            getPassed = (try? $0.get())?.first == 1
+        }
+        precondition(entered.wait(timeout: .now() + 2) == .success)
+        seizeHID.setReport(seizeDevices[0], type: .feature, data: [1, 3]) { setPassed = $0 == kIOReturnSuccess }
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(20)) { release.signal() }
+        seizeUSB.failSharedOpens = 1
+        seizeHID.vmPaused = true
+        settle()
+        seizeUSB.onOperation = nil
+        check(operations == ["get", "set", "close", "open", "open"] && getPassed && setPassed,
+              "pause drains in-flight GET and queued SET before the close/reopen")
+        check(seizeUSB.isOpen && seizeUSB.lastOpenOptions == shared, "transient failed reopen is retried as shared")
+        seizeUSB.emit([0x42, 1])
+        check(seizedInputs == 4, "input callback is restored after a successful retry")
+        seizeHID.vmPaused = false
+        seizeUSB.failSharedOpens = 2
+        var changes = 0
+        seizeHID.onChange = { changes += 1 }
+        seizeHID.stopGuest()
+        check(!seizeUSB.isOpen && !seizeHID.devices.contains { $0 === seizeDevices[0] } && changes == 1,
+              "persistent reopen failure removes the unusable HID device and notifies the bridge")
+        check(seizePuck.lastOpenOptions == shared
+              && loggedLines.contains { $0.contains("opened shared (guest stopping; Puck slot 2)") },
+              "guest shutdown/reboot releases exclusive devices before process exit")
+        seizeHID.vmPaused = true
+        seizeHID.vmPaused = false
+        check(seizePuck.lastOpenOptions == shared, "late resume cannot reacquire HID while the guest stops")
+        #endif
         #endif
         #if HAS_INPUT_MONITORING_WARNING
         let deniedUSBHID = HIDPassthrough()

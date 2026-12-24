@@ -1,5 +1,4 @@
 import AppKit
-import CoreImage
 import Darwin
 import QuartzCore
 
@@ -12,13 +11,13 @@ import QuartzCore
 /// Desktop Mode), and both clocks start over after the VM was paused (suspend, guest sleep) or
 /// the Mac slept.
 ///
-/// GPU work = libkrun's krun_gpu_get_activity counters (libkrun patch 0015), sampled every
+/// GPU work = libkrun's krun_gpu_get_activity counters (libkrun patch 0010), sampled every
 /// `tick`: virtio-gpu control-queue commands (SUBMIT_3D, RESOURCE_FLUSH, SET_SCANOUT*, …) and
 /// Venus commands virglrenderer dispatched from its in-process rings (virglrenderer patch 0009).
 /// The idle window starts at the latest of: last GPU work, gate opening (overlay gone, setting
 /// on), the game getting focus — so stale idle time never fires at once. The wording comes from
 /// the guest agent's heartbeat (`alive <uptime_ms> <loadavg1>` once a second over fx.progress)
-/// and this process's CPU time (vCPU threads included): alive → loading guidance, no
+/// and this process's CPU time (vCPU threads included): alive → "Still working…" + CPU, no
 /// heartbeat for `heartbeatTimeout` → "SteamOS is not responding…". With perf stats on it also
 /// logs the counter rates and the longest idle stretch every 5 s. Main thread only.
 final class StallMonitor {
@@ -26,6 +25,9 @@ final class StallMonitor {
 
     static let idleThreshold: TimeInterval = 2
     static let heartbeatTimeout: TimeInterval = 5
+    // Missing two one-second heartbeats on the main queue breaks the observation,
+    // even if the gap itself falls just short of the five-second timeout.
+    private static let maxPollGap: TimeInterval = 2
     static let tick: TimeInterval = 0.25
     static let perfPeriod: TimeInterval = 5
 
@@ -165,7 +167,7 @@ final class StallMonitor {
 
     private func poll() {
         let now = CACurrentMediaTime()
-        if lastPoll > 0 && now - lastPoll > Self.heartbeatTimeout {
+        if lastPoll > 0 && now - lastPoll > Self.maxPollGap {
             heartbeatObservationStarted = now
             log("stall: host polling gap \(String(format: "%.2f", now - lastPoll)) s; observing fresh heartbeat window")
         }
@@ -254,7 +256,7 @@ final class StallMonitor {
                                   observationStarted: CFTimeInterval, lastPoll: CFTimeInterval) -> Bool {
         lastAlive > 0 && now - lastAlive > heartbeatTimeout
             && now - observationStarted > heartbeatTimeout
-            && lastPoll > 0 && now - lastPoll <= heartbeatTimeout
+            && lastPoll > 0 && now - lastPoll <= maxPollGap
     }
 
     private func notResponding(at now: CFTimeInterval) -> Bool {
@@ -266,8 +268,12 @@ final class StallMonitor {
         if notResponding(at: now) {
             return (String(localized: "SteamOS is not responding…"), String(localized: "waiting (\(Int(idle)) s)"))
         }
-        return (String(localized: "Don’t Panic!"),
-                String(localized: "If the screen is frozen, the VM is most likely compiling shaders or loading content."))
+        let title = String(localized: "Still working — loading or compiling shaders…")
+        let cores = String(format: "%.1f", currentCPU())
+        let detail = heartbeatAge(at: now).map { $0 <= Self.heartbeatTimeout } == true
+            ? String(localized: "VM CPU \(cores) cores · guest alive")
+            : String(localized: "VM CPU \(cores) cores")
+        return (title, detail)
     }
 
     /// For the log: "guest alive, CPU 2.9 cores".
@@ -342,7 +348,7 @@ final class StallMonitor {
             readings[nextReading] = reading
         }
         nextReading = (nextReading + 1) % 32
-        CrashReporting.updateGPUHistory(diagnosticHistory(now: now) + "\n" + VMMemoryDiagnostics.shared.history())
+        CrashReporting.updateGPUHistory(at: now, diagnosticHistory(now: now) + "\n" + VMMemoryDiagnostics.shared.history())
     }
 
     // Unlabelled neighbouring counters can resemble a payment-card number to
@@ -389,40 +395,28 @@ final class StallMonitor {
     }
 }
 
-/// A pass-through status card over the last guest frame. The Report link accepts clicks
-/// when the monitor confirms a lost heartbeat.
-final class StallIndicatorView: LoaderCardView {
-    override var minimumCardHeight: CGFloat { 128 }
-}
-
-class LoaderCardView: NSView {
-    var minimumCardHeight: CGFloat { 84 }
-    private let cardShadow = StellaCardShadowLayer()
-    let surface = StellaCardSurface()
-    private var card: StellaStatusCardLayer { surface.card }
-    private static let snapshotContext = CIContext()
-    private let spinner = CALayer()
-    private let titleLayer = StellaTitleLayer()
+/// The indicator: a translucent card with a spinner and two lines of text over the last guest
+/// frame, in the lower third (GPU idle) or the upper left corner (shader
+/// compiles, ShaderCompileMonitor). Never takes mouse events, except on its "Report…" link while
+/// it says SteamOS is not responding; when hidden it is `isHidden` with every animation removed.
+final class StallIndicatorView: OverlayCardView {
+    enum Placement { case lowerThird, topLeft }
+    let placement: Placement
+    private let spinner = OverlaySpinner()
+    private let titleLayer = CATextLayer()
     private let detailLayer = CATextLayer()
-    private let statusLayer = CATextLayer()
     private let linkLayer = CATextLayer()
+    private let barTrack = CALayer()
+    private let barFill = CALayer()
     private var title = ""
     private var detail = ""
-    private var status = ""
-    private(set) var shown = false
-    /// Shown or hidden (after the fade-out), and the "Report…" link placed or removed on a card
-    /// already shown: the window hides the Mac cursor over the picture and shows it over the
-    /// link, so it re-decides then.
-    var onVisibilityChange: (() -> Void)?
-
     var currentTitle: String { title }
     var currentDetail: String { detail }
-    /// The card and the spinner, in view coordinates (self-test pixel checks).
-    var cardFrame: CGRect { surface.frame }
-    var spinnerFrame: CGRect { spinner.frame.offsetBy(dx: cardFrame.minX, dy: cardFrame.minY) }
+    /// The spinner in view coordinates (self-test pixel checks).
+    var spinnerFrame: CGRect { spinner.frame.offsetBy(dx: card.frame.minX, dy: card.frame.minY) }
     /// "Report…" on the card (Report a Problem), in view coordinates; empty when not shown.
-    var reportLinkFrame: CGRect {
-        showsReportLink && onReport != nil ? linkLayer.frame.offsetBy(dx: cardFrame.minX, dy: cardFrame.minY) : .zero
+    override var linkFrame: CGRect {
+        showsReportLink && onReport != nil ? linkLayer.frame.offsetBy(dx: card.frame.minX, dy: card.frame.minY) : .zero
     }
     /// Opens Report a Problem (the link is shown only when this is set).
     var onReport: (() -> Void)?
@@ -437,116 +431,68 @@ class LoaderCardView: NSView {
     }
     /// layout() places the link, then onVisibilityChange re-decides the cursor over it.
     private var reportLinkChanged = false
-
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        wantsLayer = true
-        layer = CALayer()
-        autoresizingMask = [.width, .height]
-        layer!.backgroundColor = OverlayView.color(0, 0.20)
-        spinner.opacity = 0.55
-        for alpha in [1.0, 0.87, 0.75, 0.63, 0.51, 0.39, 0.27, 0.15] {
-            let blade = CALayer()
-            blade.backgroundColor = OverlayView.color(0xd9d9d9, alpha)
-            spinner.addSublayer(blade)
+    /// A progress bar under the text (0...1), nil for none (the GPU-idle card).
+    var progress: Double? {
+        didSet {
+            guard progress != oldValue else { return }
+            if (progress == nil) != (oldValue == nil) { needsLayout = true } else { placeBarFill() }
         }
-        detailLayer.alignmentMode = .left
-        detailLayer.isWrapped = true
-        statusLayer.alignmentMode = .left
-        linkLayer.alignmentMode = .left
-        linkLayer.truncationMode = .end
-        for l in [spinner, titleLayer, detailLayer, statusLayer, linkLayer] { card.addSublayer(l) }
-        setAccessibilityElement(true)
-        setAccessibilityRole(.group)
-        layer!.addSublayer(cardShadow)
-        addSubview(surface)
-        alphaValue = 0
-        isHidden = true
+    }
+
+    init(frame: NSRect, placement: Placement = .lowerThird) {
+        self.placement = placement
+        super.init(frame: frame, fillAlpha: 0.86)
+        addTextLayers([titleLayer, detailLayer, linkLayer])
+        barTrack.backgroundColor = OverlayView.color(0xffffff, 0.1)
+        barFill.backgroundColor = OverlayView.color(0x389cff)
+        barTrack.isHidden = true
+        barFill.isHidden = true
+        card.addSublayer(barTrack)
+        card.addSublayer(barFill)
+        spinner.add(to: card)
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        guard shown, alphaValue > 0, let superview else { return nil }
-        return reportLinkFrame.contains(convert(point, from: superview)) ? self : nil
-    }
-
     override func mouseDown(with event: NSEvent) {
-        guard reportLinkFrame.contains(convert(event.locationInWindow, from: nil)) else { return }
+        guard linkFrame.contains(convert(event.locationInWindow, from: nil)) else { return }
         log("stall: Report… clicked")
         onReport?()
     }
 
-    override func resetCursorRects() {
-        if !reportLinkFrame.isEmpty { addCursorRect(reportLinkFrame, cursor: .pointingHand) }
-    }
+    func show() { showCard { spinner.start() } }
 
-    override var isOpaque: Bool { false }
-
-    // MARK: visibility
-
-    /// Pop in on first appearance and start the spinner.
-    func show() {
-        guard !shown else { return }
-        shown = true
-        isHidden = false
-        needsLayout = true
-        layoutSubtreeIfNeeded()
-        surface.transition(appearing: true, in: self, shadow: cardShadow)
-        startSpinner()
-        onVisibilityChange?()
-    }
-
-    func hide(animated: Bool = true) {
-        guard shown || (!animated && !isHidden) else { return }
-        shown = false
-        surface.transition(appearing: false, in: self, shadow: cardShadow, animated: animated) { [weak self] in
-            guard let self else { return }
-            self.isHidden = true
-            for l in [self.layer!, self.card, self.spinner, self.titleLayer, self.detailLayer, self.statusLayer, self.linkLayer] { l.removeAllAnimations() }
-            self.onVisibilityChange?()
-        }
-    }
-
-    /// True when hidden and idle (no layer animations running).
-    var isIdle: Bool {
-        isHidden && [layer!, surface.layer!, card, spinner, titleLayer, detailLayer, statusLayer, linkLayer].allSatisfy { ($0.animationKeys() ?? []).isEmpty }
-    }
-
-    private func startSpinner() {
-        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-        let rotation = CAKeyframeAnimation(keyPath: "transform.rotation.z")
-        rotation.values = (0...8).map { -Double($0) * .pi / 4 }
-        rotation.calculationMode = .discrete
-        rotation.duration = 0.8
-        rotation.repeatCount = .infinity
-        spinner.add(rotation, forKey: "spin")
-    }
+    func hide(animated: Bool = true) { hideCard(duration: animated ? 0.2 : 0) }
 
     // MARK: content
 
-    func update(title: String, detail: String, status: String = "") {
-        guard title != self.title || detail != self.detail || status != self.status else { return }
+    func update(title: String, detail: String) {
+        guard title != self.title || detail != self.detail else { return }
+        // Same-length details (monospaced digits) keep the card's width: no relayout.
+        let resize = title != self.title || detail.count != self.detail.count
         self.title = title
         self.detail = detail
-        self.status = status
-        setAccessibilityLabel(title)
-        setAccessibilityValue([detail, status].filter { !$0.isEmpty }.joined(separator: "\n"))
-        needsLayout = true
+        if resize { needsLayout = true } else { applyText() }
     }
 
-    private var scaleFactor: CGFloat { max(0.62, min(bounds.width / 1920, bounds.height / 1080)) }
-    // Figma exports its 10 px background blur as a Gaussian with a 5 px standard deviation.
-    private var backdropSigma: CGFloat { 5 * scaleFactor }
-
-    override func viewDidChangeBackingProperties() {
-        super.viewDidChangeBackingProperties()
-        needsLayout = true
+    private var titleString: NSAttributedString {
+        styledText(title, size: 15, weight: .semibold, color: 0xf5f5f5)
     }
 
-    override func setFrameSize(_ newSize: NSSize) {
-        super.setFrameSize(newSize)
-        needsLayout = true
+    private var detailString: NSAttributedString {
+        styledText(detail, size: 12, weight: .regular, color: 0xb8b8b8, digits: true)
+    }
+
+    private var linkString: NSAttributedString {
+        linkText(String(localized: "Report…", comment: "Link to report an unresponsive VM to the developer"))
+    }
+
+    private func applyText() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        titleLayer.string = titleString
+        detailLayer.string = detailString
+        CATransaction.commit()
     }
 
     override func layout() {
@@ -554,54 +500,42 @@ class LoaderCardView: NSView {
         let b = bounds
         let k = scaleFactor
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
-        let pad = 31 * k, spin = 32 * k, gap = 20 * k
-        let width = min(573 * k, max(0, b.width - 16))
-        let textX = pad + spin + gap
-        let textWidth = max(1, width - textX - pad)
-        let titleFont = NSFont.systemFont(ofSize: 24 * k, weight: .medium)
-        let bodyFont = NSFont.systemFont(ofSize: 18 * k)
-        let body = NSAttributedString(string: detail, attributes: [
-            .font: bodyFont, .foregroundColor: OverlayView.color(0xffffff, 0.5)])
-        let detailHeight = ceil(body.boundingRect(with: CGSize(width: textWidth, height: .greatestFiniteMagnitude),
-                                                  options: [.usesLineFragmentOrigin, .usesFontLeading]).height)
-        let titleHeight = ceil(29 * k)
-        let statusHeight = status.isEmpty ? 0 : ceil(21 * k)
-        let statusBlock = status.isEmpty ? 0 : 5 * k + statusHeight
-        let hasLink = showsReportLink && onReport != nil
-        let linkHeight = hasLink ? ceil(23 * k) : 0
-        let linkGap = hasLink ? 5 * k : 0
-        let textHeight = titleHeight + (detail.isEmpty ? 0 : 5 * k + detailHeight) + statusBlock + linkGap + linkHeight
-        let height = max(minimumCardHeight * k, textHeight + 52 * k)
+        let t = titleString, d = detailString
+        let link = showsReportLink && onReport != nil ? linkString : nil
+        let pad = 18 * k, spin = 26 * k, gap = 14 * k
+        let textWidth = ceil(max(t.size().width, d.size().width)) + 2
+        let linkWidth = link.map { ceil($0.size().width) + 2 } ?? 0
+        let linkSpace = link == nil ? 0 : gap + linkWidth
+        let width = min(b.width - 32, pad + spin + gap + textWidth + linkSpace + pad + 4 * k)
+        // A progress bar adds a row under the text.
+        let bar = progress != nil
+        let height = (bar ? 72 : 62) * k
+        let lift = bar ? 5 * k : 0
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        for l in [layer!, spinner, titleLayer, detailLayer, statusLayer, linkLayer] { l.contentsScale = scale }
-        let cardFrame = CGRect(x: b.midX - width / 2, y: min(56 * k, b.height * 0.06), width: width, height: height)
-        surface.fit(cardFrame, shadow: cardShadow, designScale: k, backingScale: scale)
-        spinner.bounds = CGRect(x: 0, y: 0, width: spin, height: spin)
-        spinner.position = CGPoint(x: pad + spin / 2, y: height / 2)
-        for (i, blade) in (spinner.sublayers ?? []).enumerated() {
-            let angle = CGFloat(i) * .pi / 4
-            blade.bounds = CGRect(x: 0, y: 0, width: 4 * k, height: 10 * k)
-            blade.position = CGPoint(x: spin / 2 - sin(angle) * 11 * k, y: spin / 2 + cos(angle) * 11 * k)
-            blade.cornerRadius = 2 * k
-            blade.setAffineTransform(CGAffineTransform(rotationAngle: angle))
-        }
-        let bottom = (height - textHeight) / 2
-        titleLayer.frame = CGRect(x: textX, y: bottom + textHeight - titleHeight, width: textWidth, height: titleHeight)
-        titleLayer.setText(title, font: titleFont, alignment: .left)
-        detailLayer.frame = CGRect(x: textX, y: bottom + linkHeight + linkGap + statusBlock, width: textWidth, height: detailHeight)
-        detailLayer.string = body
-        statusLayer.isHidden = status.isEmpty
-        statusLayer.frame = CGRect(x: textX, y: bottom + linkHeight + linkGap, width: textWidth, height: statusHeight)
-        statusLayer.string = NSAttributedString(string: status, attributes: [
-            .font: NSFont.systemFont(ofSize: 18 * k, weight: .medium),
-            .foregroundColor: OverlayView.color(0xffffff, 0.5)])
-        linkLayer.isHidden = !hasLink
-        let link = NSAttributedString(string: String(localized: "Report…", comment: "Link to report an unresponsive VM to the developer"),
-                                      attributes: [.font: bodyFont, .foregroundColor: OverlayView.color(0x72bfff),
-                                                   .underlineStyle: NSUnderlineStyle.single.rawValue])
-        linkLayer.frame = hasLink ? CGRect(x: textX, y: bottom, width: min(textWidth, ceil(link.size().width) + 2), height: linkHeight) : .zero
+        for l in [layer!, card, titleLayer, detailLayer, linkLayer] { l.contentsScale = scale }
+        let x = placement == .topLeft ? 16 * k : (b.width - width) / 2
+        let y = placement == .topLeft
+            ? b.height - ((window as? VMWindow)?.notchInset ?? 0) - height - 16 * k
+            : (b.height * 0.26 - height / 2).rounded()
+        placeCard(CGRect(x: x, y: y, width: width, height: height).integral)
+        let spinFrame = CGRect(x: pad, y: (height - spin) / 2, width: spin, height: spin)
+        spinner.layout(in: spinFrame, lineWidth: max(2, 2.6 * k), scale: scale)
+        let textX = pad + spin + gap
+        let textW = max(0, width - textX - pad - linkSpace)
+        titleLayer.frame = CGRect(x: textX, y: height / 2 + 1 * k + lift, width: textW, height: 20 * k)
+        detailLayer.frame = CGRect(x: textX, y: height / 2 - 18 * k + lift, width: textW, height: 16 * k)
+        barTrack.frame = CGRect(x: textX, y: 11 * k, width: textW, height: 4 * k)
+        barTrack.cornerRadius = 2 * k
+        barFill.cornerRadius = 2 * k
+        barTrack.isHidden = !bar
+        barFill.isHidden = !bar
+        placeBarFill()
+        linkLayer.frame = link == nil ? .zero : CGRect(x: width - pad - linkWidth, y: (height - 18 * k) / 2, width: linkWidth, height: 18 * k)
+        titleLayer.string = t
+        detailLayer.string = d
         linkLayer.string = link
+        linkLayer.isHidden = link == nil
         CATransaction.commit()
         window?.invalidateCursorRects(for: self)
         if reportLinkChanged {
@@ -610,23 +544,19 @@ class LoaderCardView: NSView {
         }
     }
 
+    private func placeBarFill() {
+        guard let progress else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        var fill = barTrack.frame
+        fill.size.width *= CGFloat(min(max(progress, 0), 1))
+        barFill.frame = fill
+        CATransaction.commit()
+    }
+
     /// Render the indicator (model values) over `background` at `scale` pixels per point.
     func renderImage(scale: CGFloat, under background: CGImage?) -> CGImage? {
-        renderLayerImage(scale: scale, under: background) { ctx in
-            // A layer-tree snapshot has no WindowServer backdrop. Sample the same guest
-            // pixels at output resolution, including pixels beyond the card's rounded edges.
-            guard let background else { return }
-            let target = self.bounds.size
-            let input = CIImage(cgImage: background).transformed(by: CGAffineTransform(
-                scaleX: target.width * scale / CGFloat(background.width),
-                y: target.height * scale / CGFloat(background.height)))
-            let crop = self.cardFrame.applying(CGAffineTransform(scaleX: scale, y: scale)).integral
-            let blurred = input.clampedToExtent().applyingGaussianBlur(sigma: self.backdropSigma * scale)
-            guard let patch = Self.snapshotContext.createCGImage(blurred, from: crop) else { return }
-            ctx.addPath(StellaInsetLayer.continuousPath(in: self.cardFrame, radius: self.card.cornerRadius))
-            ctx.clip()
-            ctx.draw(patch, in: crop.applying(CGAffineTransform(scaleX: 1 / scale, y: 1 / scale)))
-        }
+        renderLayerImage(scale: scale, under: background)
     }
 }
 

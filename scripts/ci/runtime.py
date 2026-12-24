@@ -10,11 +10,12 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 GUEST = ("Image", "initramfs.cpio.gz", "steamac-layer.img")
-LIBS = ("libkrun.1.dylib", "libepoxy.0.dylib", "libvirglrenderer.1.dylib",
-        "libMoltenVK.dylib", "libvulkan_kosmickrisp.dylib", "libwmtr_host.dylib")
+LIBS = ("libkrun.2.dylib", "libepoxy.0.dylib", "libvirglrenderer.1.dylib",
+        "libMoltenVK.dylib", "libvulkan_kosmickrisp.dylib", "libwmtr_host.dylib",
+        "libsteamac_shader_store.dylib")
 # The package includes the notices for both the runtime and the launcher's pinned dependencies.
 INPUTS = ["guest", "wmtr", "host/dxmt", "host/kosmickrisp", "host/libepoxy", "host/libkrun",
-          "host/moltenvk", "host/virglrenderer", "host/vrhost", "scripts/builder",
+          "host/moltenvk", "host/virglrenderer", "host/vrhost", "host/shader-store", "docker",
           "scripts/config.env", "scripts/build-image.sh", "scripts/steps", "scripts/keys",
           "LICENSE", "LICENSES", "NOTICE"]
 INPUTS += ["host/launcher/" + name for name in
@@ -46,14 +47,19 @@ def export(app, prefix, archive):
     contents = app / "Contents"
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
-        for d in ("lib", "include", "guest"):
+        for d in ("lib", "include", "guest", "libexec"):
             (root / d).mkdir()
         for name in LIBS:
             lib = contents / "Frameworks" / name
             subprocess.run(["lipo", lib, "-verify_arch", "arm64"], check=True)
             shutil.copyfile(lib, root / "lib" / name)
-        (root / "lib/libkrun.dylib").symlink_to("libkrun.1.dylib")
-        for name in ("libkrun.h", "libkrun_input.h", "libkrun_display.h"):
+        for folder, name, dest in (("Resources", "virgl_render_server", "libexec"),
+                                    ("Frameworks", "libd3dmetal-native.dylib", "lib")):
+            lib = contents / folder / name
+            subprocess.run(["lipo", lib, "-verify_arch", "x86_64"], check=True)
+            shutil.copy(lib, root / dest / name)
+        (root / "lib/libkrun.dylib").symlink_to("libkrun.2.dylib")
+        for name in ("libkrun.h", "libkrun_steamac_gpu.h"):
             shutil.copyfile(prefix / "include" / name, root / "include" / name)
         for name in ("MOLTENVK.txt", "KOSMICKRISP.txt"):
             shutil.copyfile(prefix / name, root / name)
